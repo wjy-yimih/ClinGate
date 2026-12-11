@@ -1,5 +1,7 @@
 # ClinGate — IEC 62304 & ISO 14971 Clinical Release Confidence Engine
 
+![ClinGate Cover Banner](docs/clingate-cover.jpg)
+
 > **Codegeist 2026 · Apps for Specialized Industries (Medical Device Software / MedTech)**  
 > *"Build with clinical context. Ship with audit-grade confidence."*
 
