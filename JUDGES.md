@@ -3,6 +3,9 @@
 Thank you for evaluating **ClinGate** (*Apps for Specialized Industries — Medical Device Software*)!  
 ClinGate is built **100% natively on Atlassian Forge** (zero external servers, zero external font/CDN egress, zero patient PHI).
 
+- **Official Atlassian Installation Link (Jira + Confluence)**: [Install ClinGate onto any Atlassian Cloud site](https://developer.atlassian.com/console/install/b5f08bae-171c-420e-b744-4ed9d099f9f3?signature=AYABeLsTfUXqikblJpxi7T3dhowAAAADAAdhd3Mta21zAEthcm46YXdzOmttczp1cy13ZXN0LTI6NzA5NTg3ODM1MjQzOmtleS83MDVlZDY3MC1mNTdjLTQxYjUtOWY5Yi1lM2YyZGNjMTQ2ZTcAuAECAQB4CxqLTo9l4lqXuFjNim1xJM%2Bp%2F3TVP9xHS2BrU5DRRucBdkkhkysg39c3wdi48pFqeAAAAH4wfAYJKoZIhvcNAQcGoG8wbQIBADBoBgkqhkiG9w0BBwEwHgYJYIZIAWUDBAEuMBEEDCCNwvHlkDMI6iPGmgIBEIA7u%2BCsLcJR6MbjgA1EsbKR%2BF9SKlO3klnMfLte5KBFpzATuaShxgl3O01uL3FbScp5xso2sZ6MfWC56d0AB2F3cy1rbXMAS2Fybjphd3M6a21zOmV1LXdlc3QtMTo3MDk1ODc4MzUyNDM6a2V5LzQ2MzBjZTZiLTAwYzMtNGRlMi04NzdiLTYyN2UyMDYwZTVjYwC4AQICAHi9bVMAkme4qVQX1fQHo6ePw3H40A7cGfz7yrmSfBWMXgGSwTLnKQfsk9PP2sQ9QRgeAAAAfjB8BgkqhkiG9w0BBwagbzBtAgEAMGgGCSqGSIb3DQEHATAeBglghkgBZQMEAS4wEQQM6cW9VM9%2Buma5L4cIAgEQgDsVJbbwedJlfOMGMtaWPFPICjdSEeiqqVAfUY77uE4enbEnB3p8Lo%2FgkGRDQTo75IrGX9fv3apVWb3L9gAHYXdzLWttcwBLYXJuOmF3czprbXM6dXMtZWFzdC0xOjcwOTU4NzgzNTI0MzprZXkvNmMxMjBiYTAtNGNkNS00OTg1LWI4MmUtNDBhMDQ5NTJjYzU3ALgBAgIAeDYASx0XCjkny4iLV6vz%2BKtEGSGT6kdt0QRpkn6D%2FlVEAbpfBG%2BoK%2BWBWw6mW3XNUrMAAAB%2BMHwGCSqGSIb3DQEHBqBvMG0CAQAwaAYJKoZIhvcNAQcBMB4GCWCGSAFlAwQBLjARBAxzjXovatl14JHynIQCARCAO%2BAlRIi4YPqO2JH7%2BdNfk8nyJWh7FXrPCOMhPxqN4OSuGKlvHvSv0n0j97dIAv0zlSKC0oupcH3eBc5EAgAAAAAMAAAQAAAAAAAAAAAAAAAAAH0oPdByGR6tlW7wi59vHtj%2F%2F%2F%2F%2FAAAAAQAAAAAAAAAAAAAAAQAAADJlL%2B8SjOWFEARRSj1JgiwI%2BoS2L1twN8gJyExsUDPH4hPDFwCAA%2BRufzf8GPpuaOe1gPP5YxVezqZiYXn1XIf%2F8WI%3D&product=jira&product=confluence)
+- **Public Source Repository**: https://github.com/wjy-yimih/ClinGate
+
 ---
 
 ## Fast-Track Verification (Under 3 Minutes)
@@ -14,7 +17,7 @@ ClinGate is built **100% natively on Atlassian Forge** (zero external servers, z
    - Within ~5 seconds, ClinGate automatically populates your live Jira project and Confluence space with a realistic zero-PHI medical device release (**CardioPulse™ Class-C ECG & Infusion Firmware v2.4.0**):
      - **3 Confluence Design Control Docs**: ISO 14971 Hazard Analysis (`HAZ-01..03`), Verification Protocol (`SVP-2.4`), and Release SOP (`SOP-014`).
      - **7 Linked Jira Issues**: `REQ-101` (Class-C, compliant), `REQ-102` (Class-C, **intentional Hazard Drift + missing verification**), `REQ-103` (Class-B, compliant), `VER-201` & `VER-202` (PASSED), `VER-203` (**open verification blocker**), and `CAPA-09` (**open Class-C safety CAPA**).
-4. Observe the live **BLOCKED — NON-COMPLIANT** verdict (~50/100), the **Interactive 4-Column SVG Traceability Topology**, and the **3 Critical Class-C Blockers**.
+4. Observe the live **BLOCKED — NON-COMPLIANT** verdict (**72/100**), the **Interactive 4-Column SVG Traceability Topology**, and the **3 Critical Class-C Blockers**.
 
 ### Step 2: Experience Multi-Product Context (Jira Issue Panel + Confluence Radar)
 1. Click the **`REQ-102`** node in the Topology Graph and click **Open in Atlassian**.

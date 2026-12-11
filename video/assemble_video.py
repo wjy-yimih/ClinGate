@@ -208,33 +208,32 @@ def main():
 
     srt_path = NARR_DIR / "subtitles.srt"
     if args.burn_subtitles and srt_path.exists():
-        # Escape Windows drive colon for FFmpeg subtitles filter
-        srt_escaped = srt_path.resolve().as_posix().replace(":", "\\:")
+        # Run FFmpeg with cwd=NARR_DIR and relative 'subtitles.srt' so Windows drive colons & CJK paths never break libass
         style = "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00081426,BackColour=&H99081426,BorderStyle=4,Outline=1,Shadow=0,MarginV=28"
-        run(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(stitched_silent),
-                "-i",
-                str(audio_m4a),
-                "-vf",
-                f"subtitles='{srt_escaped}':force_style='{style}'",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "18",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-shortest",
-                str(OUTPUT_MP4),
-            ]
-        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(stitched_silent.resolve()),
+            "-i",
+            str(audio_m4a.resolve()),
+            "-vf",
+            f"subtitles='subtitles.srt':force_style='{style}'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "18",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            str(OUTPUT_MP4.resolve()),
+        ]
+        print("+", " ".join(str(c) for c in cmd))
+        subprocess.check_call(cmd, cwd=str(NARR_DIR))
     else:
         run(
             [

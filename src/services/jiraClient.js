@@ -87,8 +87,12 @@ export async function getProjectDetails(projectKey) {
  * Fetch issues in a Jira project using the modern POST /rest/api/3/search/jql endpoint.
  */
 export async function searchProjectIssues(projectKey, maxResults = 100) {
+  const safeProjectKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
+  if (!safeProjectKey) {
+    throw new Error('Invalid Jira project key.');
+  }
   const body = {
-    jql: `project = "${projectKey}" ORDER BY created DESC`,
+    jql: `project = "${safeProjectKey}" ORDER BY created DESC`,
     maxResults,
     fields: [
       'summary',
@@ -143,8 +147,15 @@ export async function getIssueRemoteLinks(issueKey) {
   return Array.isArray(data) ? data : [];
 }
 
-export async function createIssue({ projectKey, summary, descriptionText, issueTypeName = 'Task', labels = [] }) {
-  const project = await getProjectDetails(projectKey);
+export async function createIssue({
+  projectKey,
+  summary,
+  descriptionText,
+  issueTypeName = 'Task',
+  labels = [],
+  projectDetails = null
+}) {
+  const project = projectDetails || (await getProjectDetails(projectKey));
   const availableTypes = (project?.issueTypes || []).filter((t) => !t.subtask);
   let resolvedType = availableTypes.find(
     (t) => t.name.toLowerCase() === issueTypeName.toLowerCase()

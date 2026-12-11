@@ -30,7 +30,7 @@ ClinGate eliminates release-day blind spots across the entire lifecycle:
 ```mermaid
 flowchart LR
     IDE["AI Coding Agent (Cursor / Antigravity / Rovo Dev)\n+ mcp-skill/SKILL.md"] -->|Atlassian MCP| MCP["Forge rovo:mcp\n(clingate-mcp)"]
-    USER["Clinical QA / MedTech Engineer"] -->|Rovo Chat| AGENT["Forge rovo:agent\nClinGate Regulatory Auditor\n+ rovo:skill (SKILL.md)"]
+    USER["Clinical QA / MedTech Engineer"] -->|Rovo Chat| AGENT["Forge rovo:agent\nClinGate Trace Assistant\n+ rovo:skill (SKILL.md)"]
     USER -->|Jira Project / Issue / Confluence| UI["Forge Custom UI (React + Vite)\nCockpit · Issue Guardrail · Confluence Radar"]
 
     MCP --> ORCH["ClinGate Audit Orchestrator\n& Deterministic IEC 62304 Engine"]

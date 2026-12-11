@@ -135,11 +135,12 @@ function CockpitView({ initialProjectKey, projects = [] }) {
     setSeeding(true);
     try {
       await invoke('seedDemoScenario', { projectKey });
+      setScopeMode('clinical');
       showToast(
         'success',
         'CardioPulse v2.4 clinical scenario seeded (3 Confluence docs + 7 Jira issues + 3 intentional Class-C blockers).'
       );
-      await loadAudit(projectKey);
+      await loadAudit(projectKey, 'clinical');
     } catch (err) {
       showToast('error', err?.message || 'Failed to seed CardioPulse demo scenario.');
     } finally {
@@ -226,6 +227,11 @@ function CockpitView({ initialProjectKey, projects = [] }) {
   };
 
   const canCertify = audit?.verdict === 'CLEARED_TO_SHIP';
+  const featuredMcpIssueKey =
+    audit?.requirements?.find((r) => r.driftedDocs?.length)?.key ||
+    audit?.requirements?.find((r) => r.safetyClass === 'Class-C')?.key ||
+    audit?.requirements?.[0]?.key ||
+    'REQ-102';
 
   return (
     <div className="cg-shell">
@@ -914,7 +920,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         onClick={() =>
                           copyText(
                             'mcp-prompt',
-                            `Before editing firmware code for ${audit.requirements?.[1]?.key || 'REQ-102'}, call ClinGate MCP tool inspect-issue-guardrails to verify IEC 62304 safety class and ISO 14971 hazard limits.`
+                            `Before editing firmware code for ${featuredMcpIssueKey}, call ClinGate MCP tool inspect-issue-guardrails to verify IEC 62304 safety class and ISO 14971 hazard limits.`
                           )
                         }
                       >
@@ -922,8 +928,8 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                       </button>
                     </div>
                     <div className="cg-mono" style={{ lineHeight: 1.55, color: '#cbd5e1' }}>
-                      &quot;Before editing firmware code for {audit.requirements?.[1]?.key || 'REQ-102'}, call ClinGate MCP
-                      tool inspect-issue-guardrails to verify IEC 62304 Class-C safety limits and ISO 14971 hazard drift.&quot;
+                      &quot;Before editing firmware code for {featuredMcpIssueKey}, call ClinGate MCP tool
+                      inspect-issue-guardrails to verify IEC 62304 Class-C safety limits and ISO 14971 hazard drift.&quot;
                     </div>
                   </div>
                 </div>

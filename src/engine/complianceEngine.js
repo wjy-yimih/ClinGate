@@ -102,7 +102,7 @@ function extractLinkedPageIds(issue, remoteLinks = [], allPages = [], demoState 
   );
   if (hazCodes.length > 0) {
     for (const page of allPages) {
-      const pageText = `${page.title || ''} ${stripHtml(page.body?.storage?.value || '')}`.toUpperCase();
+      const pageText = `${page.title || ''} ${page._fullText || stripHtml(page.body?.storage?.value || '')}`.toUpperCase();
       if (hazCodes.some((code) => pageText.includes(code))) {
         ids.add(String(page.id));
       }
@@ -163,10 +163,27 @@ function isJiraDone(issue) {
 }
 
 /**
+ * Recursively canonicalize any JS value so object keys are deterministically sorted at every depth.
+ */
+function canonicalizeValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value && typeof value === 'object') {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      sorted[key] = canonicalizeValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
  * Compute deterministic SHA-256 audit fingerprint over canonical compliance state.
  */
 export function computeAuditHash(snapshot) {
-  const canonical = JSON.stringify(snapshot, Object.keys(snapshot).sort());
+  const canonical = JSON.stringify(canonicalizeValue(snapshot));
   return createHash('sha256').update(canonical).digest('hex');
 }
 
@@ -252,6 +269,7 @@ export function evaluateClinicalCompliance({
       const lastUpdated = p.version?.createdAt || p.createdAt || new Date().toISOString();
       const webPath = p._links?.webui ? `/wiki${p._links.webui}` : `/wiki/pages/${idStr}`;
 
+      const fullText = stripHtml(p.body?.storage?.value || '');
       return {
         id: idStr,
         title: p.title,
@@ -263,7 +281,8 @@ export function evaluateClinicalCompliance({
         owners,
         contributors,
         linkedPages,
-        excerpt: stripHtml(p.body?.storage?.value || '').slice(0, 260)
+        excerpt: fullText.slice(0, 260),
+        _fullText: fullText
       };
     })
     .filter((doc) => {
@@ -858,7 +877,7 @@ export function evaluateClinicalCompliance({
     requirements: reqEvaluations,
     verifications,
     capas: capaEvaluations,
-    clinicalDocs,
+    clinicalDocs: clinicalDocs.map(({ _fullText, ...doc }) => doc),
     graph: { nodes, edges },
     teamworkGraph,
     certificates,

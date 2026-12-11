@@ -1,4 +1,5 @@
 import {
+  getProjectDetails,
   createIssue,
   linkIssues,
   addRemoteLinkToIssue,
@@ -23,12 +24,15 @@ import {
 export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDisplayName = 'Clinical QA Lead' }) {
   await resetProjectLedgers(projectKey);
 
-  // 1. Find a writable Confluence space on the site
+  // 1. Find a writable Confluence space on the site (prefer global current spaces, fallback cleanly)
   const spaces = await listConfluenceSpaces();
-  const targetSpace =
-    spaces.find((s) => s.type === 'global' && s.status === 'current') || spaces[0];
+  const candidateSpaces = [
+    ...spaces.filter((s) => s.type === 'global' && s.status === 'current'),
+    ...spaces.filter((s) => s.type !== 'global' && s.status === 'current'),
+    ...spaces.filter((s) => s.status !== 'current')
+  ];
 
-  if (!targetSpace) {
+  if (candidateSpaces.length === 0) {
     throw new Error(
       'No writable Confluence space found on this site. Please create at least one Confluence space first.'
     );
@@ -38,10 +42,15 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
   const stamp = `${now.toISOString().slice(11, 19).replace(/:/g, '')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
 
   // 2. Create 3 realistic IEC 62304 / ISO 14971 Confluence Design Control Documents
-  const hazardPage = await createConfluencePage({
-    spaceId: targetSpace.id,
-    title: `[ClinGate ${stamp}] ISO 14971 Hazard Analysis — CardioPulse v2.4 (HAZ-01..03)`,
-    storageHtml: `
+  let targetSpace = null;
+  let hazardPage = null;
+  let lastSpaceErr = null;
+  for (const space of candidateSpaces) {
+    try {
+      hazardPage = await createConfluencePage({
+        spaceId: space.id,
+        title: `[ClinGate ${stamp}] ISO 14971 Hazard Analysis — CardioPulse v2.4 (HAZ-01..03)`,
+        storageHtml: `
       <p><strong>Device Under Design Control:</strong> CardioPulse™ Class-C ECG Telemetry &amp; Closed-Loop Infusion Controller (Firmware v2.4.0)</p>
       <p><strong>Regulatory Scope:</strong> ISO 14971:2019 &amp; IEC 62304:2006+AMD1:2015 — Engineering Design Controls Only (Zero Patient PHI)</p>
       <h2>Hazard Control Matrix</h2>
@@ -56,7 +65,17 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
         </tbody>
       </table>
     `
-  });
+      });
+      targetSpace = space;
+      break;
+    } catch (err) {
+      lastSpaceErr = err;
+    }
+  }
+
+  if (!targetSpace || !hazardPage) {
+    throw lastSpaceErr || new Error('Unable to create Confluence design control pages in any available space.');
+  }
 
   const svpPage = await createConfluencePage({
     spaceId: targetSpace.id,
@@ -93,9 +112,12 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
     ? `${siteUrl}/wiki${svpPage._links?.webui || `/pages/${svpPage.id}`}`
     : `https://atlassian.net/wiki/pages/${svpPage.id}`;
 
-  // 3. Create 7 realistic Jira Issues in the target project
+  // 3. Create 7 realistic Jira Issues in the target project (reuse cached projectDetails for speed)
+  const projectDetails = await getProjectDetails(projectKey);
+
   const req101 = await createIssue({
     projectKey,
+    projectDetails,
     summary: '[REQ-101] Real-Time Ventricular Arrhythmia Alarm Latency < 150ms',
     descriptionText: `IEC 62304 Safety Class: Class-C (Life-Sustaining)\nLinked Hazard Control: HAZ-01 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC01\n\nFirmware interrupt pipeline shall trigger audible and central-station arrhythmia alerts within 150ms of QRS detection threshold crossing.`,
     labels: ['iec-62304', 'class-c', 'clingate-demo', 'haz-01']
@@ -103,6 +125,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const req102 = await createIssue({
     projectKey,
+    projectDetails,
     summary: '[REQ-102] Closed-Loop Bolus Rate Limiter Firmware Upper Bound (12.5 mL/hr)',
     descriptionText: `IEC 62304 Safety Class: Class-C (Life-Sustaining)\nLinked Hazard Control: HAZ-02 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC09\n\nDESIGN CHANGE NOTICE: Clinical firmware upper bolus rate clamp was raised from 10.0 mL/hr to 12.5 mL/hr to support rapid ICU titration. Requires ISO 14971 HAZ-02 re-assessment and fresh HIL safety boundary verification before release!`,
     labels: ['iec-62304', 'class-c', 'clingate-demo', 'haz-02', 'hazard-drift']
@@ -110,6 +133,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const req103 = await createIssue({
     projectKey,
+    projectDetails,
     summary: '[REQ-103] BLE 5.3 Telemetry Frame CRC-32 Integrity Check',
     descriptionText: `IEC 62304 Safety Class: Class-B (Non-Serious Injury Possible)\nLinked Hazard Control: HAZ-03 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC04\n\nAll wireless ECG telemetry packets shall validate IEEE 802.3 CRC-32 checksum prior to waveform buffer ingestion.`,
     labels: ['iec-62304', 'class-b', 'clingate-demo', 'haz-03']
@@ -117,6 +141,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const ver201 = await createIssue({
     projectKey,
+    projectDetails,
     summary: `[VER-201] HIL Bench Verification — Arrhythmia Alarm Latency (${req101.key})`,
     descriptionText: `Verification for ${req101.key} ([REQ-101])\nProtocol: SVP-2.4-TC01 (pageId:${svpPage.id})\nResult: 10,000/10,000 cycles passed with p99 latency = 112ms (< 150ms limit).`,
     labels: ['verification', 'class-c', 'clingate-demo', 'hil-test']
@@ -124,6 +149,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const ver202 = await createIssue({
     projectKey,
+    projectDetails,
     summary: `[VER-202] Automated Fuzz & Boundary Test — BLE CRC-32 (${req103.key})`,
     descriptionText: `Verification for ${req103.key} ([REQ-103])\nProtocol: SVP-2.4-TC04 (pageId:${svpPage.id})\nResult: 50,000 corrupted packets rejected with 0 false acceptances.`,
     labels: ['verification', 'class-b', 'clingate-demo']
@@ -131,6 +157,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const ver203 = await createIssue({
     projectKey,
+    projectDetails,
     summary: `[VER-203] Safety Boundary Verification — Bolus Rate Limiter (${req102.key})`,
     descriptionText: `Verification for ${req102.key} ([REQ-102])\nProtocol: SVP-2.4-TC09 (pageId:${svpPage.id})\nStatus: PENDING — Must execute 12.5 mL/hr fault-injection HIL test suite and record objective evidence prior to CardioPulse v2.4.0 design freeze.`,
     labels: ['verification', 'class-c', 'clingate-demo', 'hil-test']
@@ -138,6 +165,7 @@ export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDispla
 
   const capa09 = await createIssue({
     projectKey,
+    projectDetails,
     summary: '[CAPA-09] Field Safety Notice — Bradycardia Low-Pass Filter Edge Case',
     descriptionText: `IEC 62304 Safety Class: Class-C\nFDA 21 CFR 820.100 CAPA Reference: CAPA-2026-009\n\nPost-market bench surveillance identified rare false-negative bradycardia suppression at 38 BPM under 60Hz electrocautery interference. Requires verified firmware notch-filter mitigation before v2.4.0 shipment.`,
     issueTypeName: 'Bug',

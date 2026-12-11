@@ -95,6 +95,7 @@ export default function IssueGuardrailView({ issueKey }) {
 
   const isBlocked = data.complianceState === 'BLOCKED';
   const isDrifted = data.complianceState === 'DRIFTED';
+  const isOutOfScope = data.complianceState === 'OUT_OF_SCOPE';
 
   return (
     <div className="cg-compact-shell">
@@ -115,9 +116,27 @@ export default function IssueGuardrailView({ issueKey }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span className="cg-badge cg-badge-navy">{data.safetyClass}</span>
           <span className="cg-badge cg-badge-cobalt">{data.role}</span>
-          <span className={`cg-badge ${isBlocked ? 'cg-badge-blocked' : isDrifted ? 'cg-badge-drifted' : 'cg-badge-cleared'}`}>
-            {isBlocked ? <ShieldAlert size={12} /> : isDrifted ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
-            {data.complianceState}
+          <span
+            className={`cg-badge ${
+              isOutOfScope
+                ? 'cg-badge-cobalt'
+                : isBlocked
+                  ? 'cg-badge-blocked'
+                  : isDrifted
+                    ? 'cg-badge-drifted'
+                    : 'cg-badge-cleared'
+            }`}
+          >
+            {isOutOfScope ? (
+              <FileText size={12} />
+            ) : isBlocked ? (
+              <ShieldAlert size={12} />
+            ) : isDrifted ? (
+              <AlertTriangle size={12} />
+            ) : (
+              <ShieldCheck size={12} />
+            )}
+            {isOutOfScope ? 'OUT OF CLINICAL SCOPE' : data.complianceState}
           </span>
         </div>
 

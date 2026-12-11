@@ -23,8 +23,8 @@ export async function listConfluenceSpaces() {
 
 export async function listConfluencePages(spaceId = null, limit = 50) {
   const endpoint = spaceId
-    ? route`/wiki/api/v2/spaces/${spaceId}/pages?limit=${limit}&body-format=storage`
-    : route`/wiki/api/v2/pages?limit=${limit}&body-format=storage`;
+    ? route`/wiki/api/v2/spaces/${spaceId}/pages?limit=${limit}&sort=-modified-date&body-format=storage`
+    : route`/wiki/api/v2/pages?limit=${limit}&sort=-modified-date&body-format=storage`;
 
   const res = await asUser().requestConfluence(endpoint, {
     headers: { Accept: 'application/json' }
@@ -135,17 +135,6 @@ export async function appendHazardReviewToPage({ pageId, requirementKey, rationa
   }
 
   return parseJsonSafe(res);
-}
-
-export function stripHtml(html) {
-  return String(html || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 export function escapeXml(str) {

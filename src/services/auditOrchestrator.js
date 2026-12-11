@@ -32,7 +32,8 @@ import {
 } from './kvsStore.js';
 import {
   evaluateClinicalCompliance,
-  computeAuditHash
+  computeAuditHash,
+  isClinicalDesignIssue
 } from '../engine/complianceEngine.js';
 import { seedCardioPulseDemo } from './demoSeeder.js';
 
@@ -75,32 +76,59 @@ export async function runProjectAudit({ projectKey, cloudId = null, siteUrl = ''
     siteUrl: effectiveSiteUrl
   });
 
-  // Fetch Confluence pages (from demo space if seeded, else across site)
+  // Fetch Confluence pages sorted by most recently modified so large spaces never drop clinical docs
   let confluencePages = await listConfluencePages(demoState?.spaceId || null, 50);
   if (confluencePages.length === 0 && demoState?.spaceId) {
     confluencePages = await listConfluencePages(null, 50);
   }
 
-  // Fetch Jira remote links in parallel (capped at first 20 issues for speed)
+  // Guarantee active seeded demo Confluence pages are always hydrated even on 1000+ page sites
+  const demoPageIds = new Set(Object.values(demoState?.confluencePages || {}).map(String));
+  const fetchedIds = new Set(confluencePages.map((p) => String(p.id)));
+  const missingDemoPageIds = [...demoPageIds].filter((id) => !fetchedIds.has(id));
+  if (missingDemoPageIds.length > 0) {
+    const hydrated = await Promise.allSettled(missingDemoPageIds.map((id) => getConfluencePage(id)));
+    for (const res of hydrated) {
+      if (res.status === 'fulfilled' && res.value?.id) {
+        confluencePages.unshift(res.value);
+      }
+    }
+  }
+
+  // Prioritize active clinical / demo Jira issues BEFORE fetching remote links & Teamwork Graph context
+  const demoIssueSet = new Set(Object.values(demoState?.issues || {}));
+  const prioritizedIssues = [...jiraIssues].sort((a, b) => {
+    const aScore = demoIssueSet.has(a.key) ? 2 : isClinicalDesignIssue(a, null) ? 1 : 0;
+    const bScore = demoIssueSet.has(b.key) ? 2 : isClinicalDesignIssue(b, null) ? 1 : 0;
+    return bScore - aScore;
+  });
+
+  // Fetch Jira remote links in parallel for top 25 prioritized clinical issues
   const remoteLinksByIssue = {};
   await Promise.all(
-    jiraIssues.slice(0, 20).map(async (issue) => {
+    prioritizedIssues.slice(0, 25).map(async (issue) => {
       remoteLinksByIssue[issue.key] = await getIssueRemoteLinks(issue.key);
     })
   );
 
-  // Prioritize active clinical / demo Confluence docs & clinical Jira items for Teamwork Graph queries
-  const demoPageIds = new Set(Object.values(demoState?.confluencePages || {}).map(String));
+  // Prioritize active clinical / demo Confluence docs for Teamwork Graph queries
   const prioritizedPages = [...confluencePages].sort((a, b) => {
-    const aScore = demoPageIds.has(String(a.id)) ? 2 : /clingate|hazard|iso\s*14971|iec\s*62304|sop/i.test(a.title || '') ? 1 : 0;
-    const bScore = demoPageIds.has(String(b.id)) ? 2 : /clingate|hazard|iso\s*14971|iec\s*62304|sop/i.test(b.title || '') ? 1 : 0;
-    return bScore - aScore;
-  });
-
-  const demoIssueSet = new Set(Object.values(demoState?.issues || {}));
-  const prioritizedIssues = [...jiraIssues].sort((a, b) => {
-    const aScore = demoIssueSet.has(a.key) ? 1 : 0;
-    const bScore = demoIssueSet.has(b.key) ? 1 : 0;
+    const aIsCert = /^\[ClinGate Audit Certificate\]/i.test(a.title || '');
+    const bIsCert = /^\[ClinGate Audit Certificate\]/i.test(b.title || '');
+    const aScore = aIsCert
+      ? -1
+      : demoPageIds.has(String(a.id))
+        ? 3
+        : /clingate|hazard|iso\s*14971|iec\s*62304|sop/i.test(a.title || '')
+          ? 2
+          : 0;
+    const bScore = bIsCert
+      ? -1
+      : demoPageIds.has(String(b.id))
+        ? 3
+        : /clingate|hazard|iso\s*14971|iec\s*62304|sop/i.test(b.title || '')
+          ? 2
+          : 0;
     return bScore - aScore;
   });
 
@@ -151,7 +179,24 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
   const capa = audit.capas.find((c) => c.key === issueKey) || null;
 
   const target = req || ver || capa;
-  const safetyClass = target?.safetyClass || 'Class-A';
+  const safetyClass = target?.safetyClass || 'Unclassified';
+  const verPassed = Boolean(
+    ver &&
+      (ver.isDone ||
+        (ver.kvsVerifications || []).some((rec) => String(rec.outcome).toUpperCase() === 'PASSED'))
+  );
+
+  const complianceState = !target
+    ? 'OUT_OF_SCOPE'
+    : req
+      ? req.complianceState
+      : capa
+        ? capa.mitigated
+          ? 'COMPLIANT'
+          : 'BLOCKED'
+        : verPassed
+          ? 'COMPLIANT'
+          : 'BLOCKED';
 
   const iecClauses =
     safetyClass === 'Class-C'
@@ -165,36 +210,47 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
             'IEC 62304 §5.3 — Software architectural design & interface verification required',
             'IEC 62304 §7.1 — Risk control trace required for monitoring/telemetry failure modes'
           ]
-        : ['IEC 62304 §5.1 — Standard software development planning & defect tracking'];
+        : target
+          ? ['IEC 62304 §5.1 — Standard software development planning & defect tracking']
+          : ['Not enrolled in IEC 62304 Design Controls — add label `iec-62304` and `class-c`/`class-b` to activate clinical gating.'];
+
+  const allFindings = [...(audit.blockers || []), ...(audit.warnings || [])];
 
   return {
     projectKey,
     issueKey,
-    role: target?.role || 'REQUIREMENT',
+    role: target?.role || 'NON_CLINICAL',
     safetyClass,
     summary: issue.fields?.summary,
     statusName: issue.fields?.status?.name,
     projectScore: audit.score,
     projectVerdict: audit.verdict,
     projectVerdictLabel: audit.verdictLabel,
-    complianceState: req?.complianceState || (capa ? (capa.mitigated ? 'COMPLIANT' : 'BLOCKED') : ver?.isDone ? 'COMPLIANT' : 'BLOCKED'),
+    complianceState,
     iecClauses,
     linkedHazardDocs: req?.hazardDocs || [],
     driftedDocs: req?.driftedDocs || [],
     linkedVerifications: req?.linkedVerIssues || [],
     verificationRecords: target?.kvsVerifications || req?.passedKvsRecords || [],
-    issuesFound: req?.issuesFound || audit.blockers.filter((b) => b.issueKey === issueKey || b.requirementKey === issueKey),
+    issuesFound:
+      req?.issuesFound || allFindings.filter((b) => b.issueKey === issueKey || b.requirementKey === issueKey),
     teamworkGraphSummary: audit.teamworkGraph?.summary || null,
-    codingGuardrails: [
-      `Safety Classification: ${safetyClass} (${audit.standard})`,
-      ...(req?.driftedDocs?.length
-        ? [`BLOCKING DRIFT: Update/re-review Confluence Hazard Analysis before merging changes for ${issueKey}.`]
-        : []),
-      ...(req && !req.isVerified
-        ? [`VERIFICATION REQUIRED: Log PASSED verification protocol evidence before design freeze.`]
-        : []),
-      'Zero PHI Policy: Ensure no patient-identifiable data is logged in telemetry, comments, or traces.'
-    ]
+    codingGuardrails: !target
+      ? [
+          'This Jira issue is outside IEC 62304 clinical scope.',
+          'Add label `iec-62304` and `class-c` (or `class-b`) if this issue impacts medical device firmware or SaMD.',
+          'Zero PHI Policy: Ensure no patient-identifiable data is logged in telemetry, comments, or traces.'
+        ]
+      : [
+          `Safety Classification: ${safetyClass} (${audit.standard})`,
+          ...(req?.driftedDocs?.length
+            ? [`BLOCKING DRIFT: Update/re-review Confluence Hazard Analysis before merging changes for ${issueKey}.`]
+            : []),
+          ...(req && !req.isVerified
+            ? [`VERIFICATION REQUIRED: Log PASSED verification protocol evidence before design freeze.`]
+            : []),
+          'Zero PHI Policy: Ensure no patient-identifiable data is logged in telemetry, comments, or traces.'
+        ]
   };
 }
 
@@ -207,17 +263,33 @@ export async function inspectConfluencePageContext({ pageId, cloudId = null, sit
     getActiveProjectMeta()
   ]);
 
-  let projectKey = activeMeta?.projectKey;
-  if (!projectKey) {
-    const projects = await listProjects();
-    projectKey = projects[0]?.key;
+  let projectKey = activeMeta?.projectKey || null;
+  let audit = null;
+  try {
+    if (!projectKey) {
+      const projects = await listProjects();
+      projectKey = projects[0]?.key || null;
+    }
+    if (projectKey) {
+      audit = await runProjectAudit({ projectKey, cloudId, siteUrl });
+    }
+  } catch (err) {
+    console.warn('Confluence Radar Jira lookup fallback:', err.message);
   }
 
-  const audit = projectKey
-    ? await runProjectAudit({ projectKey, cloudId, siteUrl })
-    : null;
-
   const docNode = audit?.clinicalDocs?.find((d) => String(d.id) === String(pageId)) || null;
+  let owners = docNode?.owners || [];
+  let contributors = docNode?.contributors || [];
+  if (!docNode && cloudId) {
+    const pageTwg = await fetchTeamworkGraphContext({
+      cloudId,
+      accountId: null,
+      confluencePages: [page],
+      jiraIssues: []
+    });
+    owners = pageTwg.pageOwnership?.[String(pageId)] || [];
+    contributors = pageTwg.pageContributors?.[String(pageId)] || [];
+  }
   const linkedRequirements = (audit?.requirements || []).filter((r) =>
     r.linkedPageIds.includes(String(pageId))
   );
@@ -237,8 +309,8 @@ export async function inspectConfluencePageContext({ pageId, cloudId = null, sit
     projectScore: audit?.score ?? null,
     projectVerdict: audit?.verdict ?? null,
     docRole: docNode?.role || 'CLINICAL_DOC',
-    owners: docNode?.owners || [],
-    contributors: docNode?.contributors || [],
+    owners,
+    contributors,
     linkedPages: docNode?.linkedPages || [],
     linkedRequirements: linkedRequirements.map((r) => ({
       key: r.key,
@@ -263,7 +335,12 @@ export async function remediateHazardDrift({
   requirementKey,
   rationale
 }) {
-  const resolvedKey = await resolveProjectKey(projectKey);
+  const inferredProjectKey =
+    projectKey ||
+    (requirementKey && /^[A-Z][A-Z0-9_]+-\d+$/i.test(String(requirementKey).trim())
+      ? String(requirementKey).trim().split('-')[0].toUpperCase()
+      : null);
+  const resolvedKey = await resolveProjectKey(inferredProjectKey);
   const user = await getCurrentUser();
   const reviewerName = user?.displayName || 'Clinical QA Engineer';
 

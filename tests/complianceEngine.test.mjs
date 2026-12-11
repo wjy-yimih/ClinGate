@@ -6,6 +6,7 @@ import {
   detectClinicalRole,
   computeAuditHash
 } from '../src/engine/complianceEngine.js';
+import { stripHtml } from '../src/utils/textUtils.js';
 
 function makeIssue(key, summary, { labels = [], statusCat = 'new', statusName = 'To Do', type = 'Task', links = [] } = {}) {
   return {
@@ -132,4 +133,102 @@ test('clinical scope excludes unrelated non-clinical Jira issues by default', ()
     scopeMode: 'all'
   });
   assert.equal(auditAll.counts.totalRequirements, 1);
+});
+
+test('computeAuditHash canonicalizes nested objects and detects single-field tampering', () => {
+  const snapA = {
+    projectKey: 'MED',
+    score: 100,
+    requirements: [{ key: 'MED-1', isVerified: true, safetyClass: 'Class-C' }]
+  };
+  const snapReordered = {
+    requirements: [{ safetyClass: 'Class-C', key: 'MED-1', isVerified: true }],
+    score: 100,
+    projectKey: 'MED'
+  };
+  const snapTampered = {
+    projectKey: 'MED',
+    score: 100,
+    requirements: [{ key: 'MED-1', isVerified: false, safetyClass: 'Class-C' }]
+  };
+
+  assert.equal(computeAuditHash(snapA), computeAuditHash(snapReordered));
+  assert.notEqual(computeAuditHash(snapA), computeAuditHash(snapTampered));
+});
+
+test('links Confluence hazard pages via body HAZ-XX codes and excludes generated audit certificates', () => {
+  const customHazardDoc = {
+    id: '7771',
+    title: 'CardioPulse ISO 14971 Risk Matrix',
+    version: { number: 2, createdAt: '2026-12-10T12:00:00.000Z' },
+    body: { storage: { value: '<p>Risk control HAZ-42 mitigates pump stall under &mdash; IEC 62304.</p>' } },
+    _links: { webui: '/spaces/MED/pages/7771' }
+  };
+  const generatedCertDoc = {
+    id: '7772',
+    title: '[ClinGate Audit Certificate] CardioPulse-v2.4.0 — SHA-256 ABCDEF123456',
+    version: { number: 1, createdAt: '2026-12-10T13:00:00.000Z' },
+    body: { storage: { value: '<p>Certificate output</p>' } },
+    _links: { webui: '/spaces/MED/pages/7772' }
+  };
+  const req = makeIssue('MED-42', '[REQ-401] Dual-Channel Pump Stall Guardrail', {
+    labels: ['class-c', 'iec-62304']
+  });
+  req.fields.description = 'Mitigates HAZ-42 stall hazard.';
+
+  const audit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    jiraIssues: [req],
+    confluencePages: [customHazardDoc, generatedCertDoc],
+    verificationLedger: {
+      'MED-42': [{ protocolId: 'SVP-42', outcome: 'PASSED', recordedAt: '2026-12-10T12:30:00.000Z' }]
+    }
+  });
+
+  assert.equal(audit.counts.totalDocs, 1);
+  assert.equal(audit.requirements[0].hasHazardTrace, true);
+  assert.equal(audit.requirements[0].hazardDocs[0].id, '7771');
+  assert.equal(audit.clinicalDocs[0]._fullText, undefined);
+});
+
+test('stripHtml decodes named, decimal, and hex HTML entities cleanly', () => {
+  const raw = '<p>CardioPulse&trade; &mdash; IEC 62304 &sect;5.7 &#8212; &#x2122; &amp; ISO 14971</p>';
+  assert.equal(stripHtml(raw), 'CardioPulse™ — IEC 62304 §5.7 — ™ & ISO 14971');
+});
+
+test('Class-B unverified requirement triggers CONDITIONAL_REVIEW rather than hard Class-C BLOCKED when score >= 65', () => {
+  const hazardPage = {
+    id: '8801',
+    title: 'ISO 14971 Hazard Analysis (HAZ-10)',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>HAZ-10 telemetry integrity</p>' } }
+  };
+  const sopPage = {
+    id: '8802',
+    title: 'Clinical Release SOP (SOP-01)',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>SOP-01</p>' } }
+  };
+  const reqB = makeIssue('MED-10', '[REQ-103] BLE Telemetry Frame CRC-32 HAZ-10', {
+    labels: ['class-b', 'iec-62304']
+  });
+
+  const audit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    jiraIssues: [reqB],
+    confluencePages: [hazardPage, sopPage],
+    teamworkGraph: {
+      connected: true,
+      pageOwnership: { '8801': [{ id: 'u1', name: 'Owner' }], '8802': [{ id: 'u1', name: 'Owner' }] },
+      pageContributors: {},
+      linkedPagesMap: {},
+      linkedExternalPrs: {},
+      summary: { queriesExecuted: 2, queriesSucceeded: 2, totalGraphSignals: 2 }
+    }
+  });
+
+  assert.equal(audit.blockers.length, 0);
+  assert.equal(audit.warnings.length, 1);
+  assert.equal(audit.score, 75);
+  assert.equal(audit.verdict, 'CONDITIONAL_REVIEW');
 });
