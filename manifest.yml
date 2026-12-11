@@ -1,0 +1,240 @@
+modules:
+  jira:projectPage:
+    - key: clingate-cockpit
+      resource: cockpit-ui
+      resolver:
+        function: ui-resolver
+      title: ClinGate Release Gate
+      icon: resource:app-assets;clingate-icon.svg
+
+  jira:issuePanel:
+    - key: clingate-issue-guardrail
+      resource: cockpit-ui
+      resolver:
+        function: ui-resolver
+      title: ClinGate IEC 62304 Guardrail
+      icon: resource:app-assets;clingate-icon.svg
+      viewportSize: large
+
+  confluence:contentBylineItem:
+    - key: clingate-confluence-radar
+      resource: cockpit-ui
+      resolver:
+        function: ui-resolver
+      title: ClinGate Traceability Radar
+      icon: resource:app-assets;clingate-icon.svg
+      tooltip: Inspect IEC 62304 Jira requirements and hazard drift linked to this document
+
+  rovo:agent:
+    - key: clingate-compliance-agent
+      name: ClinGate Trace Assistant
+      description: Helps software teams inspect Jira and Confluence traceability, documentation freshness, and test evidence for human release review.
+      prompt: >
+        You are ClinGate Traceability Assistant, a software engineering workflow helper that
+        connects Jira issues, Confluence design documents, and Atlassian Teamwork Graph context.
+
+        You strictly assist software engineers with documentation traceability and release
+        readiness summaries. You do not provide medical advice, patient care, or binding
+        regulatory approvals; human engineers and reviewers always make all final decisions.
+
+        Workflow:
+        1. Call audit-release-gate or inspect-issue-guardrails first to retrieve live project
+           traceability scores, linked documents, Teamwork Graph owners, and open gaps.
+        2. Cite exact live Jira issue keys, Confluence page IDs, and scores returned by tools.
+        3. When a linked Confluence risk or design document is older than a Jira requirement
+           update, suggest or run remediate-hazard-drift at the user's request to append a
+           change-impact review section.
+        4. When a user supplies test results, use record-verification-evidence to log them to
+           Jira and the project verification ledger.
+        5. When all checklist gaps are resolved and the user explicitly asks to archive a
+           release snapshot, call issue-release-certificate to record the SHA-256 summary for
+           human sign-off.
+      conversationStarters:
+        - Check our current Jira project traceability and release readiness score
+        - Which high-priority requirements have outdated Confluence docs or missing tests?
+        - Help update outdated design documentation after a requirement change
+        - Archive a SHA-256 release readiness snapshot for human review
+      actions:
+        - audit-release-gate
+        - inspect-issue-guardrails
+        - remediate-hazard-drift
+        - record-verification-evidence
+        - issue-release-certificate
+      skills:
+        - clingate-iec62304-auditor
+
+  rovo:skill:
+    - key: clingate-iec62304-auditor
+      source:
+        dir: skills/clingate-iec62304-auditor
+      dependencies:
+        tools:
+          - audit-release-gate
+          - inspect-issue-guardrails
+          - remediate-hazard-drift
+          - record-verification-evidence
+          - issue-release-certificate
+
+  rovo:mcp:
+    - key: clingate-mcp
+      name: ClinGate Compliance MCP
+      tools:
+        - audit-release-gate
+        - inspect-issue-guardrails
+        - remediate-hazard-drift
+        - record-verification-evidence
+        - issue-release-certificate
+
+  action:
+    - key: audit-release-gate
+      name: Audit Clinical Release Gate
+      function: fn-audit-gate
+      actionVerb: GET
+      description: Evaluates a Jira project against IEC 62304 and ISO 14971 rules using Jira, Confluence, and Teamwork Graph. Returns Ship Confidence Score, verdict, graph, and blockers.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira project key to audit (e.g. MED). Defaults to active seeded project.
+
+    - key: inspect-issue-guardrails
+      name: Inspect Issue Guardrails
+      function: fn-inspect-issue
+      actionVerb: GET
+      description: Retrieves IEC 62304 safety class, linked ISO 14971 Confluence hazard docs, Teamwork Graph owners, verification status, and coding guardrails for a Jira issue.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: The Jira issue key to inspect (e.g. PROJ-12).
+
+    - key: remediate-hazard-drift
+      name: Remediate Hazard Drift
+      function: fn-fix-drift
+      actionVerb: UPDATE
+      description: Appends an ISO 14971 Design Change Impact Review addendum to a drifted Confluence Hazard Analysis page and re-baselines freshness in ClinGate.
+      inputs:
+        pageId:
+          title: Confluence Page ID
+          type: string
+          required: true
+          description: Confluence page ID of the drifted Hazard Analysis or SOP.
+        requirementKey:
+          title: Triggering Requirement Key
+          type: string
+          required: true
+          description: Jira requirement key whose change caused the hazard drift.
+        rationale:
+          title: Risk Assessment Rationale
+          type: string
+          required: false
+          description: Engineering rationale confirming hazard controls remain effective.
+
+    - key: record-verification-evidence
+      name: Record Verification Evidence
+      function: fn-log-verify
+      actionVerb: CREATE
+      description: Logs IEC 62304 verification test evidence (protocol ID, outcome, build SHA, notes) onto a Jira issue and updates ClinGate's verification ledger.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: true
+          description: Jira verification or requirement issue key (e.g. PROJ-15).
+        protocolId:
+          title: Verification Protocol ID
+          type: string
+          required: true
+          description: Verification protocol identifier (e.g. SVP-2.4-TC09).
+        outcome:
+          title: Test Outcome
+          type: string
+          required: true
+          description: Verification result (PASSED, FAILED, or CONDITIONAL).
+        buildRef:
+          title: Build or Commit Reference
+          type: string
+          required: false
+          description: Firmware build tag or Git commit SHA verified under test.
+        notes:
+          title: Evidence Summary
+          type: string
+          required: false
+          description: Summary of bench, HIL, or automated test results.
+
+    - key: issue-release-certificate
+      name: Issue Release Certificate
+      function: fn-issue-cert
+      actionVerb: CREATE
+      description: Verifies the project passes ClinGate (score >= 85, zero Class-C blockers), computes a SHA-256 audit hash, saves it in Forge KVS, and optionally publishes to Confluence.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira project key to certify.
+        releaseVersion:
+          title: Release Version Label
+          type: string
+          required: false
+          description: Target medical software release label (e.g. CardioPulse-v2.4.0).
+        publishToConfluence:
+          title: Publish Report to Confluence
+          type: boolean
+          required: false
+          description: When true, publishes a formatted IEC 62304 Audit Report to Confluence.
+
+  function:
+    - key: ui-resolver
+      handler: index.uiHandler
+    - key: fn-audit-gate
+      handler: index.auditReleaseGateAction
+    - key: fn-inspect-issue
+      handler: index.inspectIssueGuardrailsAction
+    - key: fn-fix-drift
+      handler: index.remediateHazardDriftAction
+    - key: fn-log-verify
+      handler: index.recordVerificationEvidenceAction
+    - key: fn-issue-cert
+      handler: index.issueReleaseCertificateAction
+
+resources:
+  - key: cockpit-ui
+    path: static/cockpit/dist
+  - key: app-assets
+    path: static/assets
+
+permissions:
+  content:
+    styles:
+      - 'unsafe-inline'
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:user:atlassian
+    - read:graph:space:confluence
+    - read:graph:pull-request:external
+
+app:
+  id: ari:cloud:ecosystem::app/b5f08bae-171c-420e-b744-4ed9d099f9f3
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  rovo:
+    tag: clingate
+    description: IEC 62304 medical device release compliance gate, traceability graph, and audit guardrails.
+    keywords:
+      - iec62304
+      - medtech
+      - fda
+      - compliance

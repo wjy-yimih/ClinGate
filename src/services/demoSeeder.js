@@ -1,0 +1,228 @@
+import {
+  createIssue,
+  linkIssues,
+  addRemoteLinkToIssue,
+  transitionIssueToDone
+} from './jiraClient.js';
+import {
+  listConfluenceSpaces,
+  createConfluencePage
+} from './confluenceClient.js';
+import {
+  setDemoState,
+  setActiveProjectMeta,
+  saveVerificationRecord,
+  resetProjectLedgers
+} from './kvsStore.js';
+
+/**
+ * Seeds a rich, zero-PHI Medical Device Software (CardioPulse v2.4) clinical release scenario
+ * directly into the user's live Jira project & Confluence space so judges can experience the
+ * complete "BLOCKED -> Remediate -> CLEARED -> SHA-256 Certified" arc in under 60 seconds.
+ */
+export async function seedCardioPulseDemo({ projectKey, siteUrl = '', userDisplayName = 'Clinical QA Lead' }) {
+  await resetProjectLedgers(projectKey);
+
+  // 1. Find a writable Confluence space on the site
+  const spaces = await listConfluenceSpaces();
+  const targetSpace =
+    spaces.find((s) => s.type === 'global' && s.status === 'current') || spaces[0];
+
+  if (!targetSpace) {
+    throw new Error(
+      'No writable Confluence space found on this site. Please create at least one Confluence space first.'
+    );
+  }
+
+  const now = new Date();
+  const stamp = `${now.toISOString().slice(11, 19).replace(/:/g, '')}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`;
+
+  // 2. Create 3 realistic IEC 62304 / ISO 14971 Confluence Design Control Documents
+  const hazardPage = await createConfluencePage({
+    spaceId: targetSpace.id,
+    title: `[ClinGate ${stamp}] ISO 14971 Hazard Analysis — CardioPulse v2.4 (HAZ-01..03)`,
+    storageHtml: `
+      <p><strong>Device Under Design Control:</strong> CardioPulse™ Class-C ECG Telemetry &amp; Closed-Loop Infusion Controller (Firmware v2.4.0)</p>
+      <p><strong>Regulatory Scope:</strong> ISO 14971:2019 &amp; IEC 62304:2006+AMD1:2015 — Engineering Design Controls Only (Zero Patient PHI)</p>
+      <h2>Hazard Control Matrix</h2>
+      <table>
+        <thead>
+          <tr><th>Hazard ID</th><th>Hazardous Situation</th><th>IEC 62304 Class</th><th>Risk Control Measure</th><th>Linked Requirement</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>HAZ-01</strong></td><td>Delayed Ventricular Arrhythmia Alarm (&gt; 150ms)</td><td>Class-C</td><td>Real-time DMA interrupt prioritization + hardware watchdog alarm fallback</td><td>REQ-101</td></tr>
+          <tr><td><strong>HAZ-02</strong></td><td>Closed-Loop Bolus Over-Infusion above 10.0 mL/hr baseline</td><td>Class-C</td><td>Dual-channel firmware bolus rate clamp (currently baselined at 10.0 mL/hr — requires re-review if upper bound increases!)</td><td>REQ-102</td></tr>
+          <tr><td><strong>HAZ-03</strong></td><td>Corrupted BLE Telemetry Frame Causing False Display</td><td>Class-B</td><td>IEEE CRC-32 frame validation with silent drop &amp; re-transmit counter</td><td>REQ-103</td></tr>
+        </tbody>
+      </table>
+    `
+  });
+
+  const svpPage = await createConfluencePage({
+    spaceId: targetSpace.id,
+    title: `[ClinGate ${stamp}] IEC 62304 Software Verification Protocol — CardioPulse v2.4 (SVP-2.4)`,
+    storageHtml: `
+      <p><strong>Protocol ID:</strong> SVP-2.4 | <strong>Standard:</strong> IEC 62304 §5.7 Software Verification</p>
+      <ul>
+        <li><strong>SVP-2.4-TC01 (REQ-101):</strong> Hardware-in-the-Loop (HIL) simulated ventricular tachycardia injection — alarm latency must remain &lt; 150ms across 10,000 cycles.</li>
+        <li><strong>SVP-2.4-TC04 (REQ-103):</strong> Automated BLE 5.3 fuzz harness injecting single- and multi-bit flips — 100% CRC-32 rejection verified.</li>
+        <li><strong>SVP-2.4-TC09 (REQ-102):</strong> Closed-loop bolus safety boundary test at 12.5 mL/hr fault injection — <em>PENDING EXECUTION</em>.</li>
+      </ul>
+    `
+  });
+
+  const sopPage = await createConfluencePage({
+    spaceId: targetSpace.id,
+    title: `[ClinGate ${stamp}] Clinical Release SOP & Class-C Change Control Policy (SOP-014)`,
+    storageHtml: `
+      <p><strong>Document ID:</strong> SOP-014 | <strong>FDA 21 CFR 820.30 Design Controls</strong></p>
+      <p>No Class-C firmware release may exit design freeze until:</p>
+      <ol>
+        <li>100% of Class-C requirements trace to an up-to-date ISO 14971 Hazard Analysis (zero Hazard Drift).</li>
+        <li>100% of Class-C verification protocols record PASSED objective evidence.</li>
+        <li>All open Class-C field safety CAPAs contain documented containment and closure verification.</li>
+        <li>A deterministic SHA-256 Release Certificate is signed and archived in the Design History File (DHF).</li>
+      </ol>
+    `
+  });
+
+  const hazardUrl = siteUrl
+    ? `${siteUrl}/wiki${hazardPage._links?.webui || `/pages/${hazardPage.id}`}`
+    : `https://atlassian.net/wiki/pages/${hazardPage.id}`;
+  const svpUrl = siteUrl
+    ? `${siteUrl}/wiki${svpPage._links?.webui || `/pages/${svpPage.id}`}`
+    : `https://atlassian.net/wiki/pages/${svpPage.id}`;
+
+  // 3. Create 7 realistic Jira Issues in the target project
+  const req101 = await createIssue({
+    projectKey,
+    summary: '[REQ-101] Real-Time Ventricular Arrhythmia Alarm Latency < 150ms',
+    descriptionText: `IEC 62304 Safety Class: Class-C (Life-Sustaining)\nLinked Hazard Control: HAZ-01 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC01\n\nFirmware interrupt pipeline shall trigger audible and central-station arrhythmia alerts within 150ms of QRS detection threshold crossing.`,
+    labels: ['iec-62304', 'class-c', 'clingate-demo', 'haz-01']
+  });
+
+  const req102 = await createIssue({
+    projectKey,
+    summary: '[REQ-102] Closed-Loop Bolus Rate Limiter Firmware Upper Bound (12.5 mL/hr)',
+    descriptionText: `IEC 62304 Safety Class: Class-C (Life-Sustaining)\nLinked Hazard Control: HAZ-02 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC09\n\nDESIGN CHANGE NOTICE: Clinical firmware upper bolus rate clamp was raised from 10.0 mL/hr to 12.5 mL/hr to support rapid ICU titration. Requires ISO 14971 HAZ-02 re-assessment and fresh HIL safety boundary verification before release!`,
+    labels: ['iec-62304', 'class-c', 'clingate-demo', 'haz-02', 'hazard-drift']
+  });
+
+  const req103 = await createIssue({
+    projectKey,
+    summary: '[REQ-103] BLE 5.3 Telemetry Frame CRC-32 Integrity Check',
+    descriptionText: `IEC 62304 Safety Class: Class-B (Non-Serious Injury Possible)\nLinked Hazard Control: HAZ-03 (Confluence pageId:${hazardPage.id})\nVerification Protocol: SVP-2.4-TC04\n\nAll wireless ECG telemetry packets shall validate IEEE 802.3 CRC-32 checksum prior to waveform buffer ingestion.`,
+    labels: ['iec-62304', 'class-b', 'clingate-demo', 'haz-03']
+  });
+
+  const ver201 = await createIssue({
+    projectKey,
+    summary: `[VER-201] HIL Bench Verification — Arrhythmia Alarm Latency (${req101.key})`,
+    descriptionText: `Verification for ${req101.key} ([REQ-101])\nProtocol: SVP-2.4-TC01 (pageId:${svpPage.id})\nResult: 10,000/10,000 cycles passed with p99 latency = 112ms (< 150ms limit).`,
+    labels: ['verification', 'class-c', 'clingate-demo', 'hil-test']
+  });
+
+  const ver202 = await createIssue({
+    projectKey,
+    summary: `[VER-202] Automated Fuzz & Boundary Test — BLE CRC-32 (${req103.key})`,
+    descriptionText: `Verification for ${req103.key} ([REQ-103])\nProtocol: SVP-2.4-TC04 (pageId:${svpPage.id})\nResult: 50,000 corrupted packets rejected with 0 false acceptances.`,
+    labels: ['verification', 'class-b', 'clingate-demo']
+  });
+
+  const ver203 = await createIssue({
+    projectKey,
+    summary: `[VER-203] Safety Boundary Verification — Bolus Rate Limiter (${req102.key})`,
+    descriptionText: `Verification for ${req102.key} ([REQ-102])\nProtocol: SVP-2.4-TC09 (pageId:${svpPage.id})\nStatus: PENDING — Must execute 12.5 mL/hr fault-injection HIL test suite and record objective evidence prior to CardioPulse v2.4.0 design freeze.`,
+    labels: ['verification', 'class-c', 'clingate-demo', 'hil-test']
+  });
+
+  const capa09 = await createIssue({
+    projectKey,
+    summary: '[CAPA-09] Field Safety Notice — Bradycardia Low-Pass Filter Edge Case',
+    descriptionText: `IEC 62304 Safety Class: Class-C\nFDA 21 CFR 820.100 CAPA Reference: CAPA-2026-009\n\nPost-market bench surveillance identified rare false-negative bradycardia suppression at 38 BPM under 60Hz electrocautery interference. Requires verified firmware notch-filter mitigation before v2.4.0 shipment.`,
+    issueTypeName: 'Bug',
+    labels: ['capa', 'class-c', 'clingate-demo', 'safety-defect']
+  });
+
+  // 4. Create native Jira Issue Links & Remote Links to Confluence
+  await Promise.allSettled([
+    linkIssues(ver201.key, req101.key),
+    linkIssues(ver202.key, req103.key),
+    linkIssues(ver203.key, req102.key),
+    addRemoteLinkToIssue(req101.key, { url: hazardUrl, title: `ISO 14971 Hazard Analysis (HAZ-01)` }),
+    addRemoteLinkToIssue(req102.key, { url: hazardUrl, title: `ISO 14971 Hazard Analysis (HAZ-02)` }),
+    addRemoteLinkToIssue(req103.key, { url: hazardUrl, title: `ISO 14971 Hazard Analysis (HAZ-03)` }),
+    addRemoteLinkToIssue(ver201.key, { url: svpUrl, title: `Verification Protocol SVP-2.4` }),
+    addRemoteLinkToIssue(ver203.key, { url: svpUrl, title: `Verification Protocol SVP-2.4` }),
+    transitionIssueToDone(ver201.key),
+    transitionIssueToDone(ver202.key)
+  ]);
+
+  // 5. Record objective PASSED verification ledger entries for VER-201 & VER-202
+  await Promise.all([
+    saveVerificationRecord(projectKey, ver201.key, {
+      protocolId: 'SVP-2.4-TC01',
+      outcome: 'PASSED',
+      buildRef: 'cardiopulse-fw-v2.4.0-rc1@a91f4c2',
+      notes: '10,000 HIL cycles completed. Max latency 118ms (p99 112ms), threshold < 150ms.',
+      recordedBy: userDisplayName,
+      recordedAt: new Date(Date.now() - 4 * 3600000).toISOString()
+    }),
+    saveVerificationRecord(projectKey, ver202.key, {
+      protocolId: 'SVP-2.4-TC04',
+      outcome: 'PASSED',
+      buildRef: 'cardiopulse-fw-v2.4.0-rc1@a91f4c2',
+      notes: '50,000 mutated BLE frames tested; 100.0% CRC-32 rejection accuracy.',
+      recordedBy: userDisplayName,
+      recordedAt: new Date(Date.now() - 3 * 3600000).toISOString()
+    })
+  ]);
+
+  // 6. Save Demo State with intentional Hazard Drift on REQ-102 -> Hazard Page
+  const driftKey = `${req102.key}::${hazardPage.id}`;
+  const demoState = {
+    seededAt: new Date().toISOString(),
+    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    spaceId: String(targetSpace.id),
+    spaceName: targetSpace.name,
+    confluencePages: {
+      hazardPageId: String(hazardPage.id),
+      svpPageId: String(svpPage.id),
+      sopPageId: String(sopPage.id)
+    },
+    issues: {
+      req101: req101.key,
+      req102: req102.key,
+      req103: req103.key,
+      ver201: ver201.key,
+      ver202: ver202.key,
+      ver203: ver203.key,
+      capa09: capa09.key
+    },
+    issueToPageMap: {
+      [req101.key]: [String(hazardPage.id), String(svpPage.id)],
+      [req102.key]: [String(hazardPage.id), String(svpPage.id)],
+      [req103.key]: [String(hazardPage.id), String(svpPage.id)]
+    },
+    reqToVerMap: {
+      [req101.key]: [ver201.key],
+      [req102.key]: [ver203.key],
+      [req103.key]: [ver202.key]
+    },
+    seededDrifts: {
+      [driftKey]: {
+        driftHours: 38,
+        reason: `${req102.key} raised closed-loop bolus upper bound from 10.0 mL/hr to 12.5 mL/hr (38h after ISO 14971 HAZ-02 baseline approval). Hazard Analysis must be re-evaluated before release.`
+      }
+    }
+  };
+
+  await setDemoState(projectKey, demoState);
+  await setActiveProjectMeta({
+    projectKey,
+    spaceId: String(targetSpace.id),
+    siteUrl
+  });
+
+  return demoState;
+}
