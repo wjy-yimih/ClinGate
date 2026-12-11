@@ -24,7 +24,11 @@ export default function IssueGuardrailView({ issueKey }) {
     setError('');
     try {
       const res = await invoke('getIssueGuardrails', { issueKey });
-      setData(res);
+      if (res?.ok === false) {
+        setError(res.error || 'Failed to inspect issue.');
+      } else {
+        setData(res);
+      }
     } catch (err) {
       setError(err?.message || 'Failed to load IEC 62304 issue guardrails.');
     } finally {
@@ -38,32 +42,53 @@ export default function IssueGuardrailView({ issueKey }) {
 
   const handleModalSubmit = async (action) => {
     setBusy(true);
+    setError('');
     try {
+      let res;
       if (action.type === 'drift') {
-        await invoke('remediateHazardDrift', {
+        res = await invoke('remediateHazardDrift', {
           projectKey: data.projectKey,
           pageId: action.pageId,
           requirementKey: action.requirementKey,
+          determination: action.determination,
           rationale: action.rationale
         });
-        setToast('ISO 14971 Hazard Analysis re-baselined in Confluence.');
+        if (!res?.success) {
+          setError(res?.message || 'Could not record ISO 14971 review.');
+          return;
+        }
+        setToast(
+          `ISO 14971 review recorded (${res.determination}, Confluence v${res.newVersion}, Jira comment: ${res.steps?.jiraCommented ? 'ok' : 'failed'}).`
+        );
       } else if (action.type === 'verify') {
-        await invoke('recordVerificationEvidence', {
+        res = await invoke('recordVerificationEvidence', {
           projectKey: data.projectKey,
           issueKey: action.issueKey,
           protocolId: action.protocolId,
           outcome: action.outcome,
           buildRef: action.buildRef,
-          notes: action.notes
+          evidenceRef: action.evidenceRef,
+          notes: action.notes,
+          closeJiraIssue: action.closeJiraIssue
         });
-        setToast('IEC 62304 verification evidence logged to Jira & KVS.');
+        if (!res?.success) {
+          setError(res?.message || 'Could not record verification evidence.');
+          return;
+        }
+        setToast(
+          `Verification ${action.protocolId} (${action.outcome}) logged · Jira commented · Transitioned: ${res.steps?.jiraTransitioned ? 'Done' : 'No'}.`
+        );
       } else if (action.type === 'capa') {
-        await invoke('mitigateCapa', {
+        res = await invoke('mitigateCapa', {
           projectKey: data.projectKey,
           issueKey: action.issueKey,
           mitigationSummary: action.mitigationSummary
         });
-        setToast('CAPA mitigation recorded & closed.');
+        if (!res?.success) {
+          setError(res?.message || 'Could not record CAPA mitigation.');
+          return;
+        }
+        setToast(`CAPA mitigation logged · Jira closed: ${res.steps?.jiraTransitioned ? 'Yes' : 'No'}.`);
       }
       setModal(null);
       await load();
@@ -85,7 +110,7 @@ export default function IssueGuardrailView({ issueKey }) {
     );
   }
 
-  if (error) {
+  if (error && !data) {
     return (
       <div className="cg-compact-shell">
         <div className="cg-toast cg-toast-error">{error}</div>
@@ -93,12 +118,13 @@ export default function IssueGuardrailView({ issueKey }) {
     );
   }
 
-  const isBlocked = data.complianceState === 'BLOCKED';
+  const isBlocked = data.complianceState === 'BLOCKED' || data.complianceState === 'INCOMPLETE_SCAN';
   const isDrifted = data.complianceState === 'DRIFTED';
   const isOutOfScope = data.complianceState === 'OUT_OF_SCOPE';
 
   return (
     <div className="cg-compact-shell">
+      {error && <div className="cg-toast cg-toast-error">{error}</div>}
       {toast && <div className="cg-toast cg-toast-success">{toast}</div>}
 
       <div
@@ -138,11 +164,24 @@ export default function IssueGuardrailView({ issueKey }) {
             )}
             {isOutOfScope ? 'OUT OF CLINICAL SCOPE' : data.complianceState}
           </span>
+          {data.latestVerificationOutcome && (
+            <span
+              className={`cg-badge ${
+                data.latestVerificationOutcome === 'PASSED'
+                  ? 'cg-badge-cleared'
+                  : data.latestVerificationOutcome === 'FAILED'
+                    ? 'cg-badge-blocked'
+                    : 'cg-badge-drifted'
+              }`}
+            >
+              LATEST TEST: {data.latestVerificationOutcome}
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <span className="cg-mono" style={{ fontSize: 12, color: '#43576f' }}>
-            Project Gate: <strong>{data.projectScore}/100</strong>
+            Project Gate: <strong>{data.projectScore}/100</strong> ({data.projectVerdict})
           </span>
           <button type="button" className="cg-btn cg-btn-outline cg-btn-sm" onClick={load}>
             <RefreshCw size={12} /> Refresh
@@ -150,7 +189,6 @@ export default function IssueGuardrailView({ issueKey }) {
         </div>
       </div>
 
-      {/* Active Issues & Instant Remediation */}
       {data.issuesFound?.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
           {data.issuesFound.map((f) => (
@@ -171,7 +209,7 @@ export default function IssueGuardrailView({ issueKey }) {
                       })
                     }
                   >
-                    Re-Baseline Hazard Doc
+                    Record ISO 14971 Review
                   </button>
                 )}
                 {f.code === 'UNVERIFIED_REQUIREMENT' && (
@@ -198,7 +236,6 @@ export default function IssueGuardrailView({ issueKey }) {
         </div>
       )}
 
-      {/* Linked ISO 14971 Hazard Docs & IEC Clauses */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12 }}>
         <div style={{ background: '#f8fafd', border: '1px solid #d7e1ec', borderRadius: 9, padding: 12 }}>
           <div className="cg-eyebrow" style={{ marginBottom: 6 }}>
@@ -243,7 +280,7 @@ export default function IssueGuardrailView({ issueKey }) {
         </div>
       </div>
 
-      <RemediationModal modal={modal} busy={busy} onClose={() => setModal(null)} onSubmit={handleModalSubmit} />
+      <RemediationModal modal={modal} busy={busy} hasDemoSeed={false} onClose={() => setModal(null)} onSubmit={handleModalSubmit} />
     </div>
   );
 }

@@ -39,20 +39,23 @@ modules:
 
         Workflow:
         1. Call audit-release-gate or inspect-issue-guardrails first to retrieve live project
-           traceability scores, linked documents, Teamwork Graph owners, and open gaps.
-        2. Cite exact live Jira issue keys, Confluence page IDs, and scores returned by tools.
-        3. When a linked Confluence risk or design document is older than a Jira requirement
-           update, suggest or run remediate-hazard-drift at the user's request to append a
-           change-impact review section.
-        4. When a user supplies test results, use record-verification-evidence to log them to
-           Jira and the project verification ledger.
-        5. When all checklist gaps are resolved and the user explicitly asks to archive a
-           release snapshot, call issue-release-certificate to record the SHA-256 summary for
-           human sign-off.
+           traceability scores, scanCoverage completeness, linked documents, Teamwork Graph owners,
+           and open blockers or warnings. If NEEDS_PROJECT is returned, ask the user which Jira
+           projectKey to inspect.
+        2. Cite exact live Jira issue keys, Confluence page IDs/versions, Teamwork Graph owners
+           (or explicitly report when unknown/forbidden), and scores returned by tools.
+        3. Never invent test results or review rationale. Only call remediate-hazard-drift when
+           the human supplies explicit rationale and determination (ACCEPTABLE, MITIGATION_REQUIRED,
+           or NEEDS_REVIEW).
+        4. Only call record-verification-evidence when the human supplies protocolId, outcome
+           (PASSED, FAILED, or CONDITIONAL), buildRef, and objective notes. Keep closeJiraIssue
+           false unless the user explicitly asks to transition the ticket.
+        5. When canCertify is true and the human explicitly asks to archive a release snapshot,
+           call issue-release-certificate with the releaseVersion and expectedSnapshotHash.
       conversationStarters:
         - Check our current Jira project traceability and release readiness score
-        - Which high-priority requirements have outdated Confluence docs or missing tests?
-        - Help update outdated design documentation after a requirement change
+        - Which requirements have drifted Confluence docs or failed/missing tests?
+        - Help record a human change-impact review after a requirement update
         - Archive a SHA-256 release readiness snapshot for human review
       actions:
         - audit-release-gate
@@ -90,31 +93,31 @@ modules:
       name: Audit Clinical Release Gate
       function: fn-audit-gate
       actionVerb: GET
-      description: Evaluates a Jira project against IEC 62304 and ISO 14971 rules using Jira, Confluence, and Teamwork Graph. Returns Ship Confidence Score, verdict, graph, and blockers.
+      description: Evaluates a Jira project against IEC 62304 and ISO 14971 rules using Jira, Confluence, and Teamwork Graph. Returns score, verdict, canCertify, scanCoverage, blockers, and warnings.
       inputs:
         projectKey:
           title: Jira Project Key
           type: string
           required: false
-          description: Jira project key to audit (e.g. MED). Defaults to active seeded project.
+          description: Explicit Jira project key to audit (e.g. PLAT).
 
     - key: inspect-issue-guardrails
       name: Inspect Issue Guardrails
       function: fn-inspect-issue
       actionVerb: GET
-      description: Retrieves IEC 62304 safety class, linked ISO 14971 Confluence hazard docs, Teamwork Graph owners, verification status, and coding guardrails for a Jira issue.
+      description: Retrieves IEC 62304 safety class, linked ISO 14971 Confluence docs/versions, latest test outcome, Teamwork Graph summary, and coding guardrails for a Jira issue.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
           required: true
-          description: The Jira issue key to inspect (e.g. PROJ-12).
+          description: The Jira issue key to inspect (e.g. PLAT-12).
 
     - key: remediate-hazard-drift
       name: Remediate Hazard Drift
       function: fn-fix-drift
       actionVerb: UPDATE
-      description: Appends an ISO 14971 Design Change Impact Review addendum to a drifted Confluence Hazard Analysis page and re-baselines freshness in ClinGate.
+      description: Appends an ISO 14971 Design Change Impact Review table with explicit human rationale and determination to a drifted Confluence page.
       inputs:
         pageId:
           title: Confluence Page ID
@@ -127,22 +130,32 @@ modules:
           required: true
           description: Jira requirement key whose change caused the hazard drift.
         rationale:
-          title: Risk Assessment Rationale
+          title: Human Engineering Rationale
+          type: string
+          required: true
+          description: Substantive human risk-review rationale (>= 12 chars); never fabricated.
+        determination:
+          title: Human Risk Determination
           type: string
           required: false
-          description: Engineering rationale confirming hazard controls remain effective.
+          description: ACCEPTABLE, MITIGATION_REQUIRED, or NEEDS_REVIEW (only ACCEPTABLE clears drift).
+        expectedVersion:
+          title: Expected Confluence Page Version
+          type: integer
+          required: false
+          description: Optional optimistic lock against concurrent Confluence page edits.
 
     - key: record-verification-evidence
       name: Record Verification Evidence
       function: fn-log-verify
       actionVerb: CREATE
-      description: Logs IEC 62304 verification test evidence (protocol ID, outcome, build SHA, notes) onto a Jira issue and updates ClinGate's verification ledger.
+      description: Logs objective IEC 62304 verification results (protocolId, PASSED/FAILED/CONDITIONAL, buildRef, evidenceRef, notes) to Jira and Forge KVS.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
           required: true
-          description: Jira verification or requirement issue key (e.g. PROJ-15).
+          description: Jira verification or requirement issue key (e.g. PLAT-15).
         protocolId:
           title: Verification Protocol ID
           type: string
@@ -152,39 +165,59 @@ modules:
           title: Test Outcome
           type: string
           required: true
-          description: Verification result (PASSED, FAILED, or CONDITIONAL).
+          description: Strict verification result (PASSED, FAILED, or CONDITIONAL).
         buildRef:
           title: Build or Commit Reference
           type: string
-          required: false
+          required: true
           description: Firmware build tag or Git commit SHA verified under test.
-        notes:
-          title: Evidence Summary
+        evidenceRef:
+          title: Objective Evidence Reference
           type: string
           required: false
-          description: Summary of bench, HIL, or automated test results.
+          description: Link or identifier of CI run, bench log, or HIL report.
+        notes:
+          title: Objective Evidence Summary
+          type: string
+          required: true
+          description: Substantive human/bench verification summary (>= 8 chars).
+        closeJiraIssue:
+          title: Also Transition Jira Ticket to Done
+          type: boolean
+          required: false
+          description: Defaults to false; set true to also close Jira ticket when PASSED.
 
     - key: issue-release-certificate
-      name: Issue Release Certificate
+      name: Issue Release Snapshot
       function: fn-issue-cert
       actionVerb: CREATE
-      description: Verifies the project passes ClinGate (score >= 85, zero Class-C blockers), computes a SHA-256 audit hash, saves it in Forge KVS, and optionally publishes to Confluence.
+      description: Verifies canCertify is true (complete scan, zero blockers/warnings, score >= 85), archives an independently recomputable SHA-256 snapshot in KVS, and optionally publishes to Confluence.
       inputs:
         projectKey:
           title: Jira Project Key
           type: string
           required: false
-          description: Jira project key to certify.
+          description: Explicit Jira project key to archive.
         releaseVersion:
           title: Release Version Label
           type: string
           required: false
-          description: Target medical software release label (e.g. CardioPulse-v2.4.0).
+          description: Target medical software release label (e.g. CardioPulse-v2.4.0-RC2).
+        expectedSnapshotHash:
+          title: Expected Snapshot SHA-256
+          type: string
+          required: false
+          description: Optional live fingerprint guard to prevent archiving stale state.
         publishToConfluence:
-          title: Publish Report to Confluence
+          title: Publish Snapshot to Confluence
           type: boolean
           required: false
-          description: When true, publishes a formatted IEC 62304 Audit Report to Confluence.
+          description: Defaults to false; set true to publish snapshot page to Confluence.
+        spaceId:
+          title: Target Confluence Space ID
+          type: string
+          required: false
+          description: Optional Confluence spaceId when publishToConfluence is true.
 
   function:
     - key: ui-resolver
@@ -232,9 +265,9 @@ app:
     architecture: arm64
   rovo:
     tag: clingate
-    description: IEC 62304 medical device release compliance gate, traceability graph, and audit guardrails.
+    description: IEC 62304 software traceability gate, hazard drift checks, and human release readiness snapshots.
     keywords:
       - iec62304
       - medtech
-      - fda
+      - qmsr
       - compliance

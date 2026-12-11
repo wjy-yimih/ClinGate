@@ -1,6 +1,17 @@
 import { createHash } from 'crypto';
 import { extractTextFromAdf, stripHtml } from '../utils/textUtils.js';
 
+export const REGULATORY_STANDARD =
+  'IEC 62304:2006+AMD1:2015 / ISO 14971:2019 / FDA QMSR (21 CFR 820 · ISO 13485; legacy §820.30/§820.100)';
+
+export const POLICY_PASS_THRESHOLD = 85;
+export const ALLOWED_OUTCOMES = new Set(['PASSED', 'FAILED', 'CONDITIONAL']);
+export const ALLOWED_DETERMINATIONS = new Set([
+  'ACCEPTABLE',
+  'MITIGATION_REQUIRED',
+  'NEEDS_REVIEW'
+]);
+
 /**
  * Determine IEC 62304 Software Safety Class from labels, summary, or description.
  */
@@ -20,7 +31,10 @@ export function detectSafetyClass(issue) {
   ) {
     return 'Class-B';
   }
-  return 'Class-A';
+  if (labels.some((l) => l === 'class-a' || l === 'iec-class-a') || /\[class[\s-]*a\]|class[\s-]*a\b/i.test(text)) {
+    return 'Class-A';
+  }
+  return 'Unclassified';
 }
 
 /**
@@ -89,14 +103,14 @@ function extractLinkedPageIds(issue, remoteLinks = [], allPages = [], demoState 
     }
   }
 
-  // 2. Explicit pageId markers or HAZ tags in issue description / summary
+  // 2. Explicit pageId markers or URLs in issue description / summary
   const text = `${issue.fields?.summary || ''} ${extractTextFromAdf(issue.fields?.description)}`;
   const explicitMatches = text.matchAll(/(?:pageId[:=]\s*|\/pages\/)(\d+)/gi);
   for (const m of explicitMatches) {
     if (pageIdsKnown.has(m[1])) ids.add(m[1]);
   }
 
-  // 3. Match by HAZ-XX code or ClinGate tag present in Confluence page title/body
+  // 3. Match by HAZ-XX / SVP / SOP codes present in Confluence page title or body
   const hazCodes = [...text.matchAll(/\b(HAZ-\d+|SVP-[\d.]+|SOP-\d+)\b/gi)].map((m) =>
     m[1].toUpperCase()
   );
@@ -116,7 +130,7 @@ function extractLinkedPageIds(issue, remoteLinks = [], allPages = [], demoState 
     }
   }
 
-  return [...ids];
+  return [...ids].sort();
 }
 
 /**
@@ -140,7 +154,6 @@ function extractLinkedIssueKeys(issue, allIssuesByKey, demoState = null) {
     if (text.includes(otherKey)) {
       linked.add(otherKey);
     }
-    // Also match [REQ-101] / [VER-201] references
     const tagMatch = (otherIssue.fields?.summary || '').match(/\[(REQ-\d+|VER-\d+|CAPA-\d+)\]/i);
     if (tagMatch && text.toUpperCase().includes(tagMatch[1].toUpperCase())) {
       linked.add(otherKey);
@@ -153,7 +166,7 @@ function extractLinkedIssueKeys(issue, allIssuesByKey, demoState = null) {
     }
   }
 
-  return [...linked];
+  return [...linked].sort();
 }
 
 function isJiraDone(issue) {
@@ -163,16 +176,90 @@ function isJiraDone(issue) {
 }
 
 /**
+ * Sort verification records newest-first by recordedAt timestamp (ties preserve original array order where index 0 is newest).
+ */
+export function sortVerificationRecordsNewestFirst(records = []) {
+  return records
+    .map((rec, idx) => ({ rec, idx }))
+    .sort((a, b) => {
+      const ta = Date.parse(a.rec?.recordedAt || 0) || 0;
+      const tb = Date.parse(b.rec?.recordedAt || 0) || 0;
+      if (tb !== ta) return tb - ta;
+      return a.idx - b.idx;
+    })
+    .map((item) => item.rec);
+}
+
+/**
+ * Evaluate verification ledger records grouped by protocolId (latest effective outcome per protocol wins!).
+ * A newer FAILED or CONDITIONAL record ALWAYS supersedes an older PASSED record AND overrides stale Jira Done status.
+ */
+export function evaluateVerificationEvidence(records = [], targetReleaseVersion = null) {
+  const ordered = sortVerificationRecordsNewestFirst(records);
+  const byProtocol = new Map();
+
+  for (const rec of ordered) {
+    const protocolKey = String(rec?.protocolId || 'DEFAULT').trim().toUpperCase();
+    if (!byProtocol.has(protocolKey)) {
+      byProtocol.set(protocolKey, rec);
+    }
+  }
+
+  const latestByProtocol = [...byProtocol.values()];
+  const latestRecord = ordered[0] || null;
+
+  if (latestByProtocol.length === 0) {
+    return {
+      hasRecords: false,
+      allLatestPassed: false,
+      hasFailure: false,
+      hasReleaseMismatch: false,
+      latestRecord: null,
+      latestByProtocol: []
+    };
+  }
+
+  const hasFailure = latestByProtocol.some(
+    (rec) => String(rec?.outcome || '').toUpperCase() !== 'PASSED'
+  );
+
+  // If a record specifies a releaseVersion and targetReleaseVersion is active, verify it isn't stale from an older release
+  const hasReleaseMismatch = Boolean(
+    targetReleaseVersion &&
+      latestByProtocol.some(
+        (rec) =>
+          rec?.releaseVersion &&
+          String(rec.releaseVersion).trim().toLowerCase() !==
+            String(targetReleaseVersion).trim().toLowerCase()
+      )
+  );
+
+  const allLatestPassed = !hasFailure && !hasReleaseMismatch;
+
+  return {
+    hasRecords: true,
+    allLatestPassed,
+    hasFailure,
+    hasReleaseMismatch,
+    latestRecord,
+    latestByProtocol
+  };
+}
+
+/**
  * Recursively canonicalize any JS value so object keys are deterministically sorted at every depth.
  */
-function canonicalizeValue(value) {
+export function canonicalizeValue(value) {
   if (Array.isArray(value)) {
     return value.map(canonicalizeValue);
   }
   if (value && typeof value === 'object') {
     const sorted = {};
     for (const key of Object.keys(value).sort()) {
-      sorted[key] = canonicalizeValue(value[key]);
+      const v = value[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeValue(v);
+      }
     }
     return sorted;
   }
@@ -185,6 +272,37 @@ function canonicalizeValue(value) {
 export function computeAuditHash(snapshot) {
   const canonical = JSON.stringify(canonicalizeValue(snapshot));
   return createHash('sha256').update(canonical).digest('hex');
+}
+
+/**
+ * Independently recompute and verify a stored Release Certificate's SHA-256 integrity.
+ */
+export function verifyCertificateIntegrity(certificate) {
+  if (!certificate || !certificate.sha256 || !certificate.signedPayload) {
+    return {
+      valid: false,
+      reason: 'Certificate is missing signedPayload or sha256 digest.'
+    };
+  }
+  const recomputedHash = computeAuditHash(certificate.signedPayload);
+  const recomputedSnapshotHash = certificate.evidenceSnapshot
+    ? computeAuditHash(certificate.evidenceSnapshot)
+    : null;
+  const certMatches = recomputedHash === certificate.sha256;
+  const snapshotMatches =
+    !recomputedSnapshotHash ||
+    !certificate.signedPayload.snapshotFingerprint ||
+    recomputedSnapshotHash === certificate.signedPayload.snapshotFingerprint;
+
+  return {
+    valid: certMatches && snapshotMatches,
+    certHashMatches: certMatches,
+    snapshotHashMatches: snapshotMatches,
+    expectedSha256: certificate.sha256,
+    recomputedSha256: recomputedHash,
+    expectedSnapshotFingerprint: certificate.signedPayload.snapshotFingerprint || null,
+    recomputedSnapshotFingerprint: recomputedSnapshotHash
+  };
 }
 
 /**
@@ -203,6 +321,7 @@ export function isClinicalDesignIssue(issue, demoState = null) {
     'class-a',
     'iec-class-c',
     'iec-class-b',
+    'iec-class-a',
     'clingate-demo',
     'verification',
     'hil-test',
@@ -224,6 +343,7 @@ export function evaluateClinicalCompliance({
   projectKey,
   projectName,
   siteUrl = '',
+  releaseVersion = null,
   jiraIssues = [],
   remoteLinksByIssue = {},
   confluencePages = [],
@@ -233,19 +353,39 @@ export function evaluateClinicalCompliance({
   capaLedger = {},
   certificates = [],
   demoState = null,
-  scopeMode = 'clinical'
+  scopeMode = 'clinical',
+  scanCoverage = null
 }) {
-  const totalProjectIssues = jiraIssues.length;
+  const effectiveReleaseVersion =
+    releaseVersion || demoState?.releaseVersion || `${projectKey}-Release-Candidate`;
 
-  // If a CardioPulse demo was seeded on this project, scope clinical mode to its active run
-  // plus any manually tagged clinical issues created alongside it.
+  const coverage = {
+    complete: scanCoverage ? Boolean(scanCoverage.complete) : true,
+    jiraFetched: scanCoverage?.jiraFetched ?? jiraIssues.length,
+    jiraTruncated: Boolean(scanCoverage?.jiraTruncated),
+    confluenceFetched: scanCoverage?.confluenceFetched ?? confluencePages.length,
+    confluenceTruncated: Boolean(scanCoverage?.confluenceTruncated),
+    remoteLinksFetched: scanCoverage?.remoteLinksFetched ?? Object.keys(remoteLinksByIssue).length,
+    remoteLinksTruncated: Boolean(scanCoverage?.remoteLinksTruncated),
+    errors: Array.isArray(scanCoverage?.errors) ? scanCoverage.errors : []
+  };
+  if (
+    coverage.jiraTruncated ||
+    coverage.confluenceTruncated ||
+    coverage.remoteLinksTruncated ||
+    coverage.errors.length > 0
+  ) {
+    coverage.complete = false;
+  }
+
+  const totalProjectIssues = jiraIssues.length;
   const demoIssueSet = new Set(Object.values(demoState?.issues || {}));
+
   const scopedJiraIssues =
     scopeMode === 'all'
       ? jiraIssues
       : jiraIssues.filter((issue) => {
           if (demoIssueSet.size > 0) {
-            // Keep active demo run + any non-demo manually tagged clinical issues
             const labels = (issue.fields?.labels || []).map((l) => l.toLowerCase());
             if (demoIssueSet.has(issue.key)) return true;
             if (labels.includes('clingate-demo')) return false;
@@ -268,8 +408,8 @@ export function evaluateClinicalCompliance({
       const versionNumber = Number(p.version?.number || 1);
       const lastUpdated = p.version?.createdAt || p.createdAt || new Date().toISOString();
       const webPath = p._links?.webui ? `/wiki${p._links.webui}` : `/wiki/pages/${idStr}`;
-
       const fullText = stripHtml(p.body?.storage?.value || '');
+
       return {
         id: idStr,
         title: p.title,
@@ -286,69 +426,112 @@ export function evaluateClinicalCompliance({
       };
     })
     .filter((doc) => {
-      // Never count generated ClinGate Audit Certificate output pages as input design docs
-      if (/^\[ClinGate Audit Certificate\]/i.test(doc.title || '')) return false;
+      // Never count generated ClinGate Audit Certificate/Snapshot pages as input design docs
+      if (/^\[ClinGate (Audit Certificate|Release Snapshot)\]/i.test(doc.title || '')) return false;
       if (demoPageIds.size > 0 && scopeMode !== 'all') {
         if (demoPageIds.has(doc.id)) return true;
         if (/^\[ClinGate\s+[\w-]+\]/i.test(doc.title)) return false;
       }
       return (
         doc.role !== 'CLINICAL_DOC' ||
-        /clingate|iec\s*62304|iso\s*14971|cardiopulse|clinical|hazard|fda/i.test(doc.title)
+        /clingate|iec\s*62304|iso\s*14971|cardiopulse|clinical|hazard|fda|qmsr/i.test(doc.title)
       );
-    });
+    })
+    .sort((a, b) => a.id.localeCompare(b.id));
 
   const docsById = new Map(clinicalDocs.map((d) => [d.id, d]));
 
-  // Normalize Jira issues
-  const normalizedIssues = scopedJiraIssues.map((issue) => {
-    const role = detectClinicalRole(issue);
-    const safetyClass = detectSafetyClass(issue);
-    const done = isJiraDone(issue);
-    const linkedPageIds = extractLinkedPageIds(
-      issue,
-      remoteLinksByIssue[issue.key] || [],
-      clinicalDocs,
-      demoState
-    );
-    const linkedIssueKeys = extractLinkedIssueKeys(issue, issuesByKey, demoState);
-    const kvsVerifications = verificationLedger[issue.key] || [];
-    const kvsCapa = capaLedger[issue.key] || null;
-    const externalPrs = teamworkGraph?.linkedExternalPrs?.[issue.key] || [];
+  // Normalize Jira issues (sorted stably by key for deterministic snapshots)
+  const normalizedIssues = scopedJiraIssues
+    .map((issue) => {
+      const role = detectClinicalRole(issue);
+      const safetyClass = detectSafetyClass(issue);
+      const done = isJiraDone(issue);
+      const linkedPageIds = extractLinkedPageIds(
+        issue,
+        remoteLinksByIssue[issue.key] || [],
+        clinicalDocs,
+        demoState
+      );
+      const linkedIssueKeys = extractLinkedIssueKeys(issue, issuesByKey, demoState);
+      const kvsVerifications = sortVerificationRecordsNewestFirst(verificationLedger[issue.key] || []);
+      const kvsCapa = capaLedger[issue.key] || null;
+      const externalPrs = teamworkGraph?.linkedExternalPrs?.[issue.key] || [];
 
-    return {
-      id: issue.id,
-      key: issue.key,
-      summary: issue.fields?.summary || issue.key,
-      descriptionText: extractTextFromAdf(issue.fields?.description),
-      role,
-      safetyClass,
-      statusName: issue.fields?.status?.name || 'Open',
-      statusCategory: issue.fields?.status?.statusCategory?.key || 'new',
-      isDone: done,
-      labels: issue.fields?.labels || [],
-      assignee: issue.fields?.assignee?.displayName || 'Unassigned',
-      updated: issue.fields?.updated || issue.fields?.created || new Date().toISOString(),
-      created: issue.fields?.created || new Date().toISOString(),
-      webUrl: siteUrl ? `${siteUrl}/browse/${issue.key}` : `/browse/${issue.key}`,
-      linkedPageIds,
-      linkedIssueKeys,
-      kvsVerifications,
-      kvsCapa,
-      externalPrs
-    };
-  });
+      return {
+        id: issue.id,
+        key: issue.key,
+        summary: issue.fields?.summary || issue.key,
+        descriptionText: extractTextFromAdf(issue.fields?.description),
+        role,
+        safetyClass,
+        statusName: issue.fields?.status?.name || 'Open',
+        statusCategory: issue.fields?.status?.statusCategory?.key || 'new',
+        isDone: done,
+        labels: issue.fields?.labels || [],
+        assignee: issue.fields?.assignee?.displayName || 'Unassigned',
+        updated: issue.fields?.updated || issue.fields?.created || new Date().toISOString(),
+        created: issue.fields?.created || new Date().toISOString(),
+        webUrl: siteUrl ? `${siteUrl}/browse/${issue.key}` : `/browse/${issue.key}`,
+        linkedPageIds,
+        linkedIssueKeys,
+        kvsVerifications,
+        kvsCapa,
+        externalPrs
+      };
+    })
+    .sort((a, b) => a.key.localeCompare(b.key));
 
   const normByKey = new Map(normalizedIssues.map((i) => [i.key, i]));
 
   const requirements = normalizedIssues.filter((i) => i.role === 'REQUIREMENT');
-  const verifications = normalizedIssues.filter((i) => i.role === 'VERIFICATION');
+  const rawVerifications = normalizedIssues.filter((i) => i.role === 'VERIFICATION');
   const capas = normalizedIssues.filter((i) => i.role === 'CAPA');
+
+  // Evaluate each Verification item strictly by its LATEST effective evidence (no stale PASSED masking a newer FAILED!)
+  const verifications = rawVerifications.map((ver) => {
+    const evalRes = evaluateVerificationEvidence(ver.kvsVerifications, null);
+    // If KVS verification records exist, the LATEST record per protocol governs unconditionally
+    // (a newer FAILED/CONDITIONAL overrides Jira Done status!). If no KVS record exists,
+    // require explicit PASSED evidence rather than assuming bare Jira Done is objective proof,
+    // UNLESS no KVS records exist AND Jira is Done (legacy Jira-only workflow fallback with explicit note).
+    const verified = evalRes.hasRecords ? evalRes.allLatestPassed : false;
+    const latestOutcome = evalRes.latestRecord?.outcome || (ver.isDone ? 'NO_OBJECTIVE_RECORD' : 'PENDING');
+
+    return {
+      ...ver,
+      verificationEval: evalRes,
+      verified,
+      latestOutcome,
+      latestRecord: evalRes.latestRecord
+    };
+  });
+
+  const verByKey = new Map(verifications.map((v) => [v.key, v]));
 
   // Evaluate each Requirement against IEC 62304 + ISO 14971 design control rules
   const blockers = [];
   const warnings = [];
   const reqEvaluations = [];
+
+  if (!coverage.complete) {
+    const reasons = [];
+    if (coverage.jiraTruncated) reasons.push(`Jira issue scan truncated at ${coverage.jiraFetched} issues`);
+    if (coverage.confluenceTruncated) reasons.push(`Confluence page scan truncated at ${coverage.confluenceFetched} pages`);
+    if (coverage.remoteLinksTruncated) reasons.push(`Jira remote-link scan truncated at ${coverage.remoteLinksFetched} issues`);
+    if (coverage.errors.length > 0) reasons.push(coverage.errors.join('; '));
+
+    blockers.push({
+      id: 'incomplete-scan-coverage',
+      code: 'INCOMPLETE_SCAN',
+      severity: 'CRITICAL',
+      safetyClass: 'System',
+      issueKey: projectKey,
+      title: 'Incomplete Audit Coverage — Sign-Off Blocked',
+      detail: `${reasons.join('. ')}. ClinGate refuses to certify a release on partial or truncated evidence.`,
+      recommendedAction: 'Narrow project/space scope or resolve read permissions and re-run Audit Now.'
+    });
+  }
 
   for (const req of requirements) {
     const linkedDocs = req.linkedPageIds.map((pid) => docsById.get(pid)).filter(Boolean);
@@ -366,17 +549,23 @@ export function evaluateClinicalCompliance({
       let driftReason = '';
       let driftHours = 0;
 
-      if (baseline && baseline.status === 'SYNCHRONIZED') {
-        // Re-baselined after remediation; check if Jira issue changed AFTER review
-        const reqTime = new Date(req.updated).getTime();
-        const revTime = new Date(baseline.reviewedAt).getTime();
-        if (reqTime - revTime > 5 * 60 * 1000) {
+      if (baseline) {
+        const determination = String(baseline.determination || 'ACCEPTABLE').toUpperCase();
+        if (determination !== 'ACCEPTABLE') {
           isDrifted = true;
-          driftHours = Math.max(1, Math.round((reqTime - revTime) / 3600000));
-          driftReason = `${req.key} was modified after ISO 14971 re-review (${baseline.reviewedAt}).`;
+          driftHours = 1;
+          driftReason = `ISO 14971 review recorded determination "${determination}" on "${hdoc.title}" (v${hdoc.versionNumber}) — residual risk not yet accepted.`;
+        } else {
+          // Re-baselined with ACCEPTABLE determination; check if Jira requirement changed AFTER review
+          const reqTime = new Date(req.updated).getTime();
+          const revTime = new Date(baseline.reviewedAt).getTime();
+          if (reqTime - revTime > 5 * 60 * 1000) {
+            isDrifted = true;
+            driftHours = Math.max(1, Math.round((reqTime - revTime) / 3600000));
+            driftReason = `${req.key} was modified after ISO 14971 re-review (${baseline.reviewedAt}).`;
+          }
         }
       } else if (seededDrift) {
-        // Intentional seeded drift for clinical demonstration until remediated
         isDrifted = true;
         driftHours = seededDrift.driftHours || 38;
         driftReason =
@@ -404,34 +593,108 @@ export function evaluateClinicalCompliance({
       }
     }
 
-    // Check Verification Closure (linked VER issues or KVS verification records)
-    const linkedVerIssues = req.linkedIssueKeys
-      .map((k) => normByKey.get(k))
-      .filter((item) => item && item.role === 'VERIFICATION');
+    // Check Verification Closure: ALL linked VER issues must pass by their LATEST effective record!
+    const linkedVerIssues = [];
+    const seenVerKeys = new Set();
 
-    // Also include reverse links (VER issue pointing to REQ)
+    for (const k of req.linkedIssueKeys) {
+      const v = verByKey.get(k);
+      if (v && !seenVerKeys.has(v.key)) {
+        seenVerKeys.add(v.key);
+        linkedVerIssues.push(v);
+      }
+    }
     for (const ver of verifications) {
-      if (
-        ver.linkedIssueKeys.includes(req.key) &&
-        !linkedVerIssues.some((existing) => existing.key === ver.key)
-      ) {
+      if (ver.linkedIssueKeys.includes(req.key) && !seenVerKeys.has(ver.key)) {
+        seenVerKeys.add(ver.key);
         linkedVerIssues.push(ver);
       }
     }
+    linkedVerIssues.sort((a, b) => a.key.localeCompare(b.key));
 
-    const passedKvsRecords = [
-      ...req.kvsVerifications.filter((v) => String(v.outcome).toUpperCase() === 'PASSED'),
+    const directEval = evaluateVerificationEvidence(req.kvsVerifications, null);
+
+    // Every linked verification ticket must be verified (ALL, never SOME!), AND if direct KVS records
+    // exist on the requirement itself, their latest record per protocol must also be PASSED.
+    let isVerified = false;
+    let verificationFailureDetail = '';
+
+    if (linkedVerIssues.length > 0) {
+      const failingVers = linkedVerIssues.filter((v) => !v.verified);
+      const directFailed = directEval.hasRecords && !directEval.allLatestPassed;
+      isVerified = failingVers.length === 0 && !directFailed;
+
+      if (!isVerified) {
+        if (directFailed) {
+          const rec = directEval.latestRecord;
+          verificationFailureDetail = `Latest verification record on ${req.key} (${rec.protocolId}, build ${rec.buildRef || 'unspecified'}) is ${rec.outcome}.`;
+        } else {
+          const firstFail = failingVers[0];
+          const latest = firstFail.latestRecord;
+          if (latest && String(latest.outcome).toUpperCase() !== 'PASSED') {
+            verificationFailureDetail = `Latest verification on ${firstFail.key} (${latest.protocolId}, build ${latest.buildRef || 'unspecified'}) is ${latest.outcome} — supersedes any prior PASSED result.`;
+          } else {
+            verificationFailureDetail = `Linked verification ${firstFail.key} (${firstFail.statusName}) lacks a current PASSED objective verification record (${linkedVerIssues.length - failingVers.length}/${linkedVerIssues.length} passed).`;
+          }
+        }
+      }
+    } else {
+      // No linked VER issue: require direct objective PASSED record on the requirement itself
+      isVerified = directEval.hasRecords && directEval.allLatestPassed;
+      if (!isVerified) {
+        if (directEval.hasRecords && directEval.latestRecord) {
+          const rec = directEval.latestRecord;
+          verificationFailureDetail = `Latest verification on ${req.key} (${rec.protocolId}, build ${rec.buildRef || 'unspecified'}) is ${rec.outcome}.`;
+        } else {
+          verificationFailureDetail = `No objective PASSED verification protocol record found for ${req.key}.`;
+        }
+      }
+    }
+
+    const latestVerificationSnapshots = [
+      ...directEval.latestByProtocol.map((rec) => ({
+        issueKey: req.key,
+        protocolId: rec.protocolId,
+        outcome: rec.outcome,
+        buildRef: rec.buildRef || '',
+        evidenceRef: rec.evidenceRef || '',
+        recordedAt: rec.recordedAt || ''
+      })),
       ...linkedVerIssues.flatMap((v) =>
-        (v.kvsVerifications || []).filter((rec) => String(rec.outcome).toUpperCase() === 'PASSED')
+        (v.verificationEval?.latestByProtocol || []).map((rec) => ({
+          issueKey: v.key,
+          protocolId: rec.protocolId,
+          outcome: rec.outcome,
+          buildRef: rec.buildRef || '',
+          evidenceRef: rec.evidenceRef || '',
+          recordedAt: rec.recordedAt || ''
+        }))
       )
     ];
 
-    const hasDoneVerIssue = linkedVerIssues.some((v) => v.isDone);
-    const isVerified = hasDoneVerIssue || passedKvsRecords.length > 0;
+    const passedKvsRecords = latestVerificationSnapshots.filter(
+      (r) => String(r.outcome).toUpperCase() === 'PASSED'
+    );
 
     // Determine requirement state & push blockers/warnings
     let complianceState = 'COMPLIANT';
     const issuesFound = [];
+
+    if (req.safetyClass === 'Unclassified') {
+      complianceState = 'DRIFTED';
+      const finding = {
+        id: `unclassified-${req.key}`,
+        code: 'UNCLASSIFIED_SAFETY_CLASS',
+        severity: 'MEDIUM',
+        safetyClass: 'Unclassified',
+        issueKey: req.key,
+        title: `${req.key} lacks an explicit IEC 62304 safety class`,
+        detail: `IEC 62304 §4.3 requires explicit Class-A, Class-B, or Class-C classification (ClinGate does not silently default unknown items to Class-A).`,
+        recommendedAction: `Add label class-c, class-b, or class-a to ${req.key}.`
+      };
+      issuesFound.push(finding);
+      warnings.push(finding);
+    }
 
     if (!hasHazardTrace && (req.safetyClass === 'Class-C' || req.safetyClass === 'Class-B')) {
       complianceState = req.safetyClass === 'Class-C' ? 'BLOCKED' : 'DRIFTED';
@@ -465,7 +728,7 @@ export function evaluateClinicalCompliance({
           pageTitle: drift.pageTitle,
           title: `Hazard Drift: ${req.key} invalidated "${drift.pageTitle}"`,
           detail: drift.reason,
-          recommendedAction: `Run ISO 14971 Design Change Impact Review on Confluence page ${drift.pageId} and re-baseline.`
+          recommendedAction: `Run ISO 14971 Design Change Impact Review on Confluence page ${drift.pageId} and record an explicit human decision.`
         };
         issuesFound.push(finding);
         if (finding.severity === 'CRITICAL') blockers.push(finding);
@@ -475,7 +738,7 @@ export function evaluateClinicalCompliance({
 
     if (!isVerified) {
       complianceState = req.safetyClass === 'Class-C' ? 'BLOCKED' : 'DRIFTED';
-      const openVer = linkedVerIssues.find((v) => !v.isDone);
+      const openVer = linkedVerIssues.find((v) => !v.verified);
       const finding = {
         id: `unverified-${req.key}`,
         code: 'UNVERIFIED_REQUIREMENT',
@@ -483,13 +746,11 @@ export function evaluateClinicalCompliance({
         safetyClass: req.safetyClass,
         issueKey: openVer ? openVer.key : req.key,
         requirementKey: req.key,
-        title: `${req.key} missing closed IEC 62304 verification evidence`,
-        detail: openVer
-          ? `Linked verification task ${openVer.key} is currently "${openVer.statusName}" with no PASSED test record.`
-          : `No completed verification issue or PASSED protocol evidence found for ${req.key}.`,
+        title: `${req.key} missing current PASSED IEC 62304 verification`,
+        detail: verificationFailureDetail,
         recommendedAction: openVer
-          ? `Execute test protocol and record PASSED evidence on ${openVer.key}.`
-          : `Create or execute a verification protocol for ${req.key} and record PASSED evidence.`
+          ? `Execute test protocol and record PASSED evidence (with build SHA & evidence ref) on ${openVer.key}.`
+          : `Execute a verification protocol for ${req.key} and record PASSED evidence.`
       };
       issuesFound.push(finding);
       if (finding.severity === 'CRITICAL') blockers.push(finding);
@@ -502,6 +763,7 @@ export function evaluateClinicalCompliance({
       driftedDocs,
       linkedVerIssues,
       passedKvsRecords,
+      latestVerificationSnapshots,
       hasHazardTrace,
       isVerified,
       complianceState,
@@ -509,9 +771,20 @@ export function evaluateClinicalCompliance({
     });
   }
 
-  // Evaluate CAPA / Safety Defects
+  // Evaluate CAPA / Safety Defects (reopened Jira CAPA overrides stale KVS closure!)
   const capaEvaluations = capas.map((capa) => {
-    const mitigated = capa.isDone || Boolean(capa.kvsCapa?.mitigated);
+    const kvsMitigated = Boolean(capa.kvsCapa?.mitigated);
+    let reopenedAfterApproval = false;
+    if (kvsMitigated && !capa.isDone) {
+      const updatedMs = Date.parse(capa.updated || 0) || 0;
+      const approvedMs = Date.parse(capa.kvsCapa?.approvedAt || 0) || 0;
+      // If Jira CAPA is NOT Done and was updated > 5 minutes after KVS approval, treat as reopened!
+      if (updatedMs - approvedMs > 5 * 60 * 1000) {
+        reopenedAfterApproval = true;
+      }
+    }
+    const mitigated = !reopenedAfterApproval && (capa.isDone || kvsMitigated);
+
     if (!mitigated) {
       const finding = {
         id: `capa-${capa.key}`,
@@ -519,8 +792,12 @@ export function evaluateClinicalCompliance({
         severity: capa.safetyClass === 'Class-C' ? 'CRITICAL' : 'HIGH',
         safetyClass: capa.safetyClass,
         issueKey: capa.key,
-        title: `Open ${capa.safetyClass} Safety CAPA: ${capa.key}`,
-        detail: `${capa.summary} remains "${capa.statusName}". FDA 21 CFR 820.100 prohibits release with unresolved Class-C field safety CAPAs.`,
+        title: reopenedAfterApproval
+          ? `Reopened ${capa.safetyClass} Safety CAPA: ${capa.key}`
+          : `Open ${capa.safetyClass} Safety CAPA: ${capa.key}`,
+        detail: reopenedAfterApproval
+          ? `${capa.key} was reopened in Jira ("${capa.statusName}") after prior CAPA closure (${capa.kvsCapa?.approvedAt}). Re-review and updated containment evidence are mandatory.`
+          : `${capa.summary} remains "${capa.statusName}". FDA QMSR / ISO 13485 (legacy 21 CFR 820.100) prohibits shipping with unresolved Class-C safety CAPAs.`,
         recommendedAction: `Document verified CAPA containment/mitigation and close ${capa.key}.`
       };
       if (finding.severity === 'CRITICAL') blockers.push(finding);
@@ -528,11 +805,12 @@ export function evaluateClinicalCompliance({
     }
     return {
       ...capa,
-      mitigated
+      mitigated,
+      reopenedAfterApproval
     };
   });
 
-  // 5-Pillar Deterministic Score (100 points total)
+  // 5-Pillar Deterministic Score (100 points total; policy threshold >= 85)
   const totalReqs = reqEvaluations.length;
   const reqsWithHazard = reqEvaluations.filter((r) => r.hasHazardTrace).length;
   const reqsDrifted = reqEvaluations.filter((r) => r.driftedDocs.length > 0).length;
@@ -585,24 +863,32 @@ export function evaluateClinicalCompliance({
 
   let verdict = 'NO_DATA';
   let verdictLabel = 'Awaiting Clinical Scenario';
-  if (totalReqs > 0) {
+  if (!coverage.complete) {
+    verdict = 'INCOMPLETE_SCAN';
+    verdictLabel = 'INCOMPLETE SCAN — SIGN-OFF BLOCKED';
+  } else if (totalReqs > 0) {
     if (blockers.length > 0 || score < 65) {
       verdict = 'BLOCKED';
       verdictLabel = 'BLOCKED — NON-COMPLIANT';
-    } else if (score < 85 || warnings.length > 0) {
+    } else if (score < POLICY_PASS_THRESHOLD || warnings.length > 0) {
       verdict = 'CONDITIONAL_REVIEW';
       verdictLabel = 'CONDITIONAL REVIEW';
     } else {
       verdict = 'CLEARED_TO_SHIP';
-      verdictLabel = 'CLEARED TO SHIP';
+      verdictLabel = 'CLEARED FOR HUMAN SIGN-OFF';
     }
   }
+
+  const canCertify =
+    verdict === 'CLEARED_TO_SHIP' &&
+    coverage.complete &&
+    blockers.length === 0 &&
+    warnings.length === 0;
 
   // Build 4-Column Interactive Topology Graph
   const nodes = [];
   const edges = [];
 
-  // Layer 0: Confluence Hazard Analysis & SOPs
   for (const doc of clinicalDocs) {
     const affectedByDrift = reqEvaluations.some((r) =>
       r.driftedDocs.some((d) => d.pageId === doc.id)
@@ -628,7 +914,6 @@ export function evaluateClinicalCompliance({
     });
   }
 
-  // Layer 1: Jira Software Requirements
   for (const req of reqEvaluations) {
     nodes.push({
       id: `req-${req.key}`,
@@ -653,11 +938,11 @@ export function evaluateClinicalCompliance({
         driftedDocs: req.driftedDocs,
         issuesFound: req.issuesFound,
         passedKvsRecords: req.passedKvsRecords,
+        latestVerificationSnapshots: req.latestVerificationSnapshots,
         externalPrs: req.externalPrs
       }
     });
 
-    // Edges: Hazard Doc -> Requirement
     for (const hdoc of req.hazardDocs) {
       const isDrift = req.driftedDocs.some((d) => d.pageId === hdoc.id);
       edges.push({
@@ -670,14 +955,7 @@ export function evaluateClinicalCompliance({
     }
   }
 
-  // Layer 2: Verification Tasks & CAPA Defects
-  const addedLayer2 = new Set();
   for (const ver of verifications) {
-    const passedKvs = (ver.kvsVerifications || []).some(
-      (rec) => String(rec.outcome).toUpperCase() === 'PASSED'
-    );
-    const verified = ver.isDone || passedKvs;
-    addedLayer2.add(ver.key);
     nodes.push({
       id: `ver-${ver.key}`,
       layer: 2,
@@ -685,30 +963,27 @@ export function evaluateClinicalCompliance({
       key: ver.key,
       title: ver.summary,
       safetyClass: ver.safetyClass,
-      status: verified ? 'compliant' : 'blocked',
+      status: ver.verified ? 'compliant' : 'blocked',
       webUrl: ver.webUrl,
       meta: {
         issueKey: ver.key,
         statusName: ver.statusName,
         assignee: ver.assignee,
         kvsVerifications: ver.kvsVerifications,
-        verified
+        latestOutcome: ver.latestOutcome,
+        verified: ver.verified
       }
     });
   }
 
   for (const req of reqEvaluations) {
     for (const ver of req.linkedVerIssues) {
-      const passedKvs = (ver.kvsVerifications || []).some(
-        (rec) => String(rec.outcome).toUpperCase() === 'PASSED'
-      );
-      const verified = ver.isDone || passedKvs;
       edges.push({
         id: `e-req-${req.key}-ver-${ver.key}`,
         from: `req-${req.key}`,
         to: `ver-${ver.key}`,
-        label: verified ? 'VERIFIED' : 'PENDING TEST',
-        state: verified ? 'ok' : 'broken'
+        label: ver.verified ? 'VERIFIED' : ver.latestOutcome === 'FAILED' ? 'FAILED' : 'PENDING TEST',
+        state: ver.verified ? 'ok' : 'broken'
       });
     }
   }
@@ -727,50 +1002,49 @@ export function evaluateClinicalCompliance({
         issueKey: capa.key,
         statusName: capa.statusName,
         mitigated: capa.mitigated,
+        reopenedAfterApproval: capa.reopenedAfterApproval,
         kvsCapa: capa.kvsCapa
       }
     });
   }
 
-  // Layer 3: Release Gate & SHA-256 Certificate Node
+  // Layer 3: Release Gate & SHA-256 Snapshot Node
   const latestCert = certificates[0] || null;
   const gateNodeId = 'gate-release-signoff';
   nodes.push({
     id: gateNodeId,
     layer: 3,
     kind: 'RELEASE_GATE',
-    key: latestCert ? `CERT ${latestCert.sha256.slice(0, 8).toUpperCase()}` : 'IEC 62304 GATE',
+    key: latestCert ? `SNAP ${latestCert.sha256.slice(0, 8).toUpperCase()}` : 'IEC 62304 GATE',
     title: latestCert
-      ? `Signed: ${latestCert.releaseVersion}`
-      : verdict === 'CLEARED_TO_SHIP'
-        ? 'Ready for SHA-256 Release Sign-Off'
-        : `Release Blocked (${blockers.length} Critical)`,
+      ? `Archived: ${latestCert.releaseVersion}`
+      : canCertify
+        ? 'Ready for Human Release Sign-Off'
+        : verdict === 'INCOMPLETE_SCAN'
+          ? 'Blocked: Incomplete Scan'
+          : `Gate Blocked (${blockers.length} Critical, ${warnings.length} Warnings)`,
     safetyClass: 'Class-C',
-    status:
-      verdict === 'CLEARED_TO_SHIP'
-        ? 'compliant'
-        : verdict === 'CONDITIONAL_REVIEW'
-          ? 'drifted'
-          : 'blocked',
+    status: canCertify
+      ? 'compliant'
+      : verdict === 'CONDITIONAL_REVIEW'
+        ? 'drifted'
+        : 'blocked',
     webUrl: latestCert?.confluenceUrl || '',
     meta: {
       score,
       verdict,
+      canCertify,
       latestCert
     }
   });
 
-  // Edges into Gate Node from Layer 2 (Verifications + CAPAs)
   for (const ver of verifications) {
-    const passed =
-      ver.isDone ||
-      (ver.kvsVerifications || []).some((r) => String(r.outcome).toUpperCase() === 'PASSED');
     edges.push({
       id: `e-ver-${ver.key}-gate`,
       from: `ver-${ver.key}`,
       to: gateNodeId,
-      label: passed ? 'EVIDENCE OK' : 'MISSING PROOF',
-      state: passed ? 'ok' : 'broken'
+      label: ver.verified ? 'EVIDENCE OK' : ver.latestOutcome === 'FAILED' ? 'TEST FAILED' : 'MISSING PROOF',
+      state: ver.verified ? 'ok' : 'broken'
     });
   }
   for (const capa of capaEvaluations) {
@@ -783,38 +1057,53 @@ export function evaluateClinicalCompliance({
     });
   }
 
-  // Canonical state fingerprint preview
-  const snapshotPayload = {
+  // Versioned, independently recomputable canonical Evidence Snapshot
+  const evidenceSnapshot = {
+    schemaVersion: '2.0',
     projectKey,
+    releaseVersion: effectiveReleaseVersion,
+    policyPassThreshold: POLICY_PASS_THRESHOLD,
+    scanCoverageComplete: coverage.complete,
     score,
     verdict,
     requirements: reqEvaluations.map((r) => ({
       key: r.key,
+      updated: r.updated,
       safetyClass: r.safetyClass,
       hasHazardTrace: r.hasHazardTrace,
-      driftedCount: r.driftedDocs.length,
-      isVerified: r.isVerified
+      driftedDocIds: r.driftedDocs.map((d) => d.pageId).sort(),
+      isVerified: r.isVerified,
+      verifications: r.latestVerificationSnapshots
     })),
     docs: clinicalDocs.map((d) => ({
       id: d.id,
+      role: d.role,
       versionNumber: d.versionNumber,
       lastUpdated: d.lastUpdated
     })),
     capas: capaEvaluations.map((c) => ({
       key: c.key,
-      mitigated: c.mitigated
+      statusName: c.statusName,
+      updated: c.updated,
+      mitigated: c.mitigated,
+      approvedAt: c.kvsCapa?.approvedAt || null
     }))
   };
 
   return {
     projectKey,
     projectName: projectName || projectKey,
+    releaseVersion: effectiveReleaseVersion,
     evaluatedAt: new Date().toISOString(),
-    standard: 'IEC 62304:2006+AMD1:2015 / ISO 14971:2019 / FDA 21 CFR 820.30',
-    phiNotice: 'Engineering Design Controls Only — Zero Patient PHI Stored or Processed',
+    standard: REGULATORY_STANDARD,
+    phiNotice:
+      'Intended for non-PHI engineering design controls only. ClinGate reads Jira/Confluence text within the selected engineering scope and surfaces excerpts to authorized Atlassian & MCP clients.',
     score,
+    policyPassThreshold: POLICY_PASS_THRESHOLD,
     verdict,
     verdictLabel,
+    canCertify,
+    scanCoverage: coverage,
     pillars: [
       {
         key: 'hazardCoverage',
@@ -838,7 +1127,7 @@ export function evaluateClinicalCompliance({
         label: 'IEC 62304 Verification Closure',
         score: pillarVerificationClosure,
         max: 25,
-        detail: `${reqsVerified}/${totalReqs} requirements backed by PASSED verification evidence`
+        detail: `${reqsVerified}/${totalReqs} requirements backed by current PASSED objective evidence`
       },
       {
         key: 'capaClearance',
@@ -856,8 +1145,8 @@ export function evaluateClinicalCompliance({
         score: pillarGraphAccountability,
         max: 10,
         detail: teamworkGraph?.connected
-          ? `${teamworkGraph.summary.queriesSucceeded}/${teamworkGraph.summary.queriesExecuted} live Teamwork Graph queries verified (${teamworkGraph.summary.totalGraphSignals} signals)`
-          : `${clinicalDocs.length} design control docs indexed (Teamwork Graph ready)`
+          ? `${teamworkGraph.summary.queriesSucceeded}/${teamworkGraph.summary.queriesExecuted} live Teamwork Graph queries verified (${teamworkGraph.summary.totalGraphSignals} signals, ${docsWithOwners}/${clinicalDocs.length} docs with owners)`
+          : `${clinicalDocs.length} design control docs indexed (Teamwork Graph unavailable/unindexed)`
       }
     ],
     counts: {
@@ -881,7 +1170,8 @@ export function evaluateClinicalCompliance({
     graph: { nodes, edges },
     teamworkGraph,
     certificates,
-    snapshotFingerprint: computeAuditHash(snapshotPayload),
+    evidenceSnapshot,
+    snapshotFingerprint: computeAuditHash(evidenceSnapshot),
     hasDemoSeed: Boolean(demoState?.seededAt)
   };
 }

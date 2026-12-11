@@ -1,13 +1,18 @@
 import { kvs } from '@forge/kvs';
 
-const KEY_ACTIVE_PROJECT = 'clingate:active-project';
-
-export async function getActiveProjectMeta() {
-  return (await kvs.get(KEY_ACTIVE_PROJECT)) || null;
+/**
+ * Per-user active project preference (isolated by Atlassian accountId so concurrent users
+ * auditing different projects never overwrite each other's active project).
+ * Read-only audits NEVER mutate this key; only explicit demo seeding or user actions update it.
+ */
+export async function getUserActiveProjectMeta(accountId) {
+  if (!accountId || accountId === 'unknown') return null;
+  return (await kvs.get(`clingate:user-active:${accountId}`)) || null;
 }
 
-export async function setActiveProjectMeta(meta) {
-  await kvs.set(KEY_ACTIVE_PROJECT, {
+export async function setUserActiveProjectMeta(accountId, meta) {
+  if (!accountId || accountId === 'unknown') return;
+  await kvs.set(`clingate:user-active:${accountId}`, {
     ...meta,
     updatedAt: new Date().toISOString()
   });
@@ -30,7 +35,19 @@ export async function getVerificationLedger(projectKey) {
 export async function saveVerificationRecord(projectKey, issueKey, record) {
   const ledger = await getVerificationLedger(projectKey);
   const existing = Array.isArray(ledger[issueKey]) ? ledger[issueKey] : [];
-  ledger[issueKey] = [record, ...existing].slice(0, 20);
+  // Deduplicate exact retry (same protocolId + outcome + buildRef + recordedAt)
+  const isDuplicate = existing.some(
+    (e) =>
+      e.protocolId === record.protocolId &&
+      e.outcome === record.outcome &&
+      e.buildRef === record.buildRef &&
+      e.notes === record.notes &&
+      Math.abs((Date.parse(e.recordedAt || 0) || 0) - (Date.parse(record.recordedAt || 0) || 0)) < 15000
+  );
+  if (isDuplicate) {
+    return existing;
+  }
+  ledger[issueKey] = [record, ...existing].slice(0, 50);
   await kvs.set(`clingate:verifications:${projectKey}`, ledger);
   return ledger[issueKey];
 }
@@ -59,25 +76,47 @@ export async function saveCapaMitigation(projectKey, issueKey, record) {
   return ledger;
 }
 
+/**
+ * Individually stored immutable Release Snapshots / Certificates (never silently truncated at 15,
+ * and NEVER wiped by demo seeding). Backward-compatible with legacy array key `clingate:certs:${projectKey}`.
+ */
 export async function getReleaseCertificates(projectKey) {
   if (!projectKey) return [];
-  const list = await kvs.get(`clingate:certs:${projectKey}`);
-  return Array.isArray(list) ? list : [];
+  const [indexList, legacyList] = await Promise.all([
+    kvs.get(`clingate:cert-index:${projectKey}`),
+    kvs.get(`clingate:certs:${projectKey}`)
+  ]);
+
+  const hashes = Array.isArray(indexList) ? indexList : [];
+  const loaded = await Promise.all(
+    hashes.map((hash) => kvs.get(`clingate:cert:${projectKey}:${hash}`))
+  );
+
+  const byHash = new Map();
+  for (const cert of loaded) {
+    if (cert?.sha256) byHash.set(cert.sha256, cert);
+  }
+  if (Array.isArray(legacyList)) {
+    for (const cert of legacyList) {
+      if (cert?.sha256 && !byHash.has(cert.sha256)) {
+        byHash.set(cert.sha256, cert);
+      }
+    }
+  }
+
+  return [...byHash.values()].sort(
+    (a, b) => (Date.parse(b.issuedAt || 0) || 0) - (Date.parse(a.issuedAt || 0) || 0)
+  );
 }
 
 export async function saveReleaseCertificate(projectKey, cert) {
-  const list = await getReleaseCertificates(projectKey);
-  const updated = [cert, ...list].slice(0, 15);
-  await kvs.set(`clingate:certs:${projectKey}`, updated);
-  return updated;
-}
+  // Store full certificate record individually under its immutable SHA-256 key
+  await kvs.set(`clingate:cert:${projectKey}:${cert.sha256}`, cert);
 
-export async function resetProjectLedgers(projectKey) {
-  await Promise.all([
-    kvs.delete(`clingate:demo:${projectKey}`),
-    kvs.delete(`clingate:verifications:${projectKey}`),
-    kvs.delete(`clingate:baselines:${projectKey}`),
-    kvs.delete(`clingate:capas:${projectKey}`),
-    kvs.delete(`clingate:certs:${projectKey}`)
-  ]);
+  const existingIndex = await kvs.get(`clingate:cert-index:${projectKey}`);
+  const indexList = Array.isArray(existingIndex) ? existingIndex : [];
+  if (!indexList.includes(cert.sha256)) {
+    await kvs.set(`clingate:cert-index:${projectKey}`, [cert.sha256, ...indexList]);
+  }
+  return getReleaseCertificates(projectKey);
 }

@@ -5,7 +5,7 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
   const clamped = Math.max(0, Math.min(100, Number(score) || 0));
   const radius = 64;
   const circumference = 2 * Math.PI * radius;
-  const arcFraction = 0.75; // 270-degree precision instrumentation dial
+  const arcFraction = 0.75;
   const arcLength = circumference * arcFraction;
   const dashOffset = arcLength * (1 - clamped / 100);
 
@@ -21,13 +21,12 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
     accent = '#d97706';
     badgeClass = 'cg-badge-drifted';
     VerdictIcon = AlertTriangle;
-  } else if (verdict === 'BLOCKED') {
+  } else if (verdict === 'BLOCKED' || verdict === 'INCOMPLETE_SCAN') {
     accent = '#dc2626';
     badgeClass = 'cg-badge-blocked';
     VerdictIcon = ShieldAlert;
   }
 
-  // Generate 21 precision dial ticks around 270°
   const ticks = Array.from({ length: 21 }, (_, idx) => {
     const angleDeg = 135 + (idx / 20) * 270;
     const rad = (angleDeg * Math.PI) / 180;
@@ -60,7 +59,6 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
             strokeWidth={t.major ? 1.8 : 1}
           />
         ))}
-        {/* Background Track */}
         <circle
           cx="90"
           cy="90"
@@ -72,7 +70,6 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
           strokeLinecap="round"
           transform="rotate(135 90 90)"
         />
-        {/* Active Precision Arc */}
         <circle
           cx="90"
           cy="90"
@@ -113,10 +110,10 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
           y="156"
           textAnchor="middle"
           fill="#6c8097"
-          fontSize="10"
+          fontSize="9.5"
           fontFamily="IBM Plex Mono, monospace"
         >
-          PASS THRESHOLD ≥ 85 · 0 CLASS-C BLOCKS
+          POLICY ≥ 85 · COMPLETE SCAN · 0 FINDINGS
         </text>
       </svg>
 
@@ -150,12 +147,13 @@ export default function ConfidenceGauge({ score = 0, verdict = 'NO_DATA', verdic
             style={{
               fontSize: 16,
               fontWeight: 700,
-              color: (counts.criticalBlockers ?? 0) > 0 ? '#dc2626' : '#059669'
+              color: (counts.criticalBlockers ?? 0) > 0 ? '#dc2626' : (counts.warnings ?? 0) > 0 ? '#d97706' : '#059669'
             }}
           >
             {counts.criticalBlockers ?? 0}
+            {(counts.warnings ?? 0) > 0 ? `+${counts.warnings}w` : ''}
           </div>
-          <div style={{ fontSize: 10.5, color: '#6c8097' }}>Critical Blocks</div>
+          <div style={{ fontSize: 10.5, color: '#6c8097' }}>Blocks / Warns</div>
         </div>
         <div>
           <div className="cg-mono" style={{ fontSize: 16, fontWeight: 700, color: '#0284c7' }}>

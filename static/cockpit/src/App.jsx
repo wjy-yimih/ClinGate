@@ -4,6 +4,7 @@ import {
   Activity,
   ShieldCheck,
   ShieldAlert,
+  AlertTriangle,
   Sparkles,
   RefreshCw,
   GitBranch,
@@ -16,7 +17,8 @@ import {
   ClipboardCheck,
   FileWarning,
   Download,
-  Cpu
+  Cpu,
+  CheckCircle2
 } from 'lucide-react';
 import ConfidenceGauge from './components/ConfidenceGauge.jsx';
 import TraceabilityGraph from './components/TraceabilityGraph.jsx';
@@ -28,55 +30,73 @@ const MCP_TOOLS_CATALOG = [
   {
     name: 'inspect-issue-guardrails',
     verb: 'GET',
-    purpose: 'Fetch IEC 62304 safety class, linked ISO 14971 hazards, drift warnings, and coding guardrails before modifying code.'
+    purpose: 'Fetch IEC 62304 safety class, linked ISO 14971 hazard pageId/version, latest test outcome, and coding guardrails.'
   },
   {
     name: 'audit-release-gate',
     verb: 'GET',
-    purpose: 'Compute deterministic 100-pt Ship Confidence Score, Teamwork Graph ownership signals, and Class-C blockers.'
+    purpose: 'Compute deterministic 100-pt Ship Confidence Score, scanCoverage completeness, blockers, warnings, and canCertify.'
   },
   {
     name: 'remediate-hazard-drift',
     verb: 'UPDATE',
-    purpose: 'Append ISO 14971 Design Change Impact Review table directly to drifted Confluence Hazard Analysis page.'
+    purpose: 'Append ISO 14971 Design Change Impact Review with explicit human rationale & determination to Confluence.'
   },
   {
     name: 'record-verification-evidence',
     verb: 'CREATE',
-    purpose: 'Log objective HIL/bench protocol verification results to Jira & Forge KVS and transition verification ticket to Done.'
+    purpose: 'Log strict PASSED/FAILED/CONDITIONAL evidence (protocolId, buildRef, evidenceRef, notes) to Jira & KVS.'
   },
   {
     name: 'issue-release-certificate',
     verb: 'CREATE',
-    purpose: 'Mint deterministic SHA-256 Clinical Release Certificate in Forge KVS and publish Design History File to Confluence.'
+    purpose: 'Verify canCertify & snapshot hash, archive independently recomputable SHA-256 snapshot in KVS (Confluence opt-in).'
   }
 ];
 
 function buildRtmMarkdown(audit) {
   const lines = [
-    `# ClinGate IEC 62304 Traceability Audit Report — ${audit.releaseVersion}`,
+    `# ClinGate IEC 62304 Traceability Snapshot — ${audit.releaseVersion}`,
     '',
     `- **Project:** ${audit.projectName} (${audit.projectKey})`,
-    `- **Standard:** ${audit.standard}`,
+    `- **Regulatory Reference:** ${audit.standard}`,
     `- **Evaluated At (UTC):** ${audit.evaluatedAt}`,
-    `- **Ship Confidence Score:** ${audit.score}/100 (${audit.verdictLabel})`,
-    `- **Audit Snapshot Fingerprint (SHA-256):** \`${audit.snapshotFingerprint}\``,
-    `- **Privacy Notice:** ${audit.phiNotice}`,
+    `- **Policy Score:** ${audit.score}/100 (Threshold ≥ ${audit.policyPassThreshold || 85}) — ${audit.verdictLabel}`,
+    `- **Scan Coverage Complete:** ${audit.scanCoverage?.complete ? 'YES' : 'NO (INCOMPLETE)'}`,
+    `- **Evidence Snapshot Fingerprint (SHA-256):** \`${audit.snapshotFingerprint}\``,
+    `- **Scope Notice:** ${audit.phiNotice}`,
     '',
     '## Requirement Traceability Matrix (RTM)',
     '',
-    '| Requirement | Safety Class | Linked ISO 14971 Hazard Doc | Drift Status | Verification | Gate Status |',
+    '| Requirement | Safety Class | Linked ISO 14971 Hazard Doc | Drift Status | Latest Verification | Gate Status |',
     '| --- | --- | --- | --- | --- | --- |'
   ];
 
   for (const r of audit.requirements || []) {
     const docs = r.hazardDocs?.map((d) => `${d.title} (v${d.versionNumber})`).join('; ') || 'MISSING';
     const drift = r.driftedDocs?.length ? `DRIFT (${r.driftedDocs[0].driftHours}h)` : 'SYNCHRONIZED';
-    const ver = r.isVerified ? 'PASSED' : 'UNVERIFIED';
-    lines.push(`| ${r.key}: ${r.summary} | ${r.safetyClass} | ${docs} | ${drift} | ${ver} | ${r.complianceState} |`);
+    const latestVer = r.latestVerificationSnapshots?.length
+      ? r.latestVerificationSnapshots.map((v) => `${v.protocolId}:${v.outcome} (${v.buildRef || 'n/a'})`).join('; ')
+      : r.isVerified
+        ? 'PASSED'
+        : 'UNVERIFIED';
+    lines.push(`| ${r.key}: ${r.summary} | ${r.safetyClass} | ${docs} | ${drift} | ${latestVer} | ${r.complianceState} |`);
   }
 
   return lines.join('\n');
+}
+
+function twgStatusBadge(t) {
+  if (t.status === 'LIVE_SIGNALS') {
+    return { cls: 'cg-badge-cleared', label: `LIVE (${t.signalCount ?? 1})` };
+  }
+  if (t.status === 'LIVE_EMPTY' || t.ok) {
+    return { cls: 'cg-badge-cobalt', label: 'LIVE (0)' };
+  }
+  if (t.status === 'FORBIDDEN') {
+    return { cls: 'cg-badge-blocked', label: '403 DENIED' };
+  }
+  return { cls: 'cg-badge-drifted', label: 'ERROR' };
 }
 
 function CockpitView({ initialProjectKey, projects = [] }) {
@@ -91,12 +111,14 @@ function CockpitView({ initialProjectKey, projects = [] }) {
   const [modal, setModal] = useState(null);
   const [toast, setToast] = useState(null);
   const [copiedId, setCopiedId] = useState('');
+  const [verifiedCerts, setVerifiedCerts] = useState({});
+  const [expandedCertHash, setExpandedCertHash] = useState('');
 
   const showToast = (kind, message) => {
     setToast({ kind, message });
     setTimeout(() => {
       setToast((prev) => (prev?.message === message ? null : prev));
-    }, 6500);
+    }, 7500);
   };
 
   const loadAudit = useCallback(
@@ -106,6 +128,10 @@ function CockpitView({ initialProjectKey, projects = [] }) {
       setLoading(true);
       try {
         const res = await invoke('getProjectAudit', { projectKey: key, scopeMode: mode });
+        if (res?.error) {
+          showToast('error', res.error);
+          return;
+        }
         setAudit(res);
         if (res?.projectKey && res.projectKey !== projectKey) {
           setProjectKey(res.projectKey);
@@ -131,6 +157,11 @@ function CockpitView({ initialProjectKey, projects = [] }) {
     loadAudit(projectKey, scopeMode);
   }, [projectKey, scopeMode, loadAudit]);
 
+  const handleProjectChange = (nextKey) => {
+    setProjectKey(nextKey);
+    invoke('selectActiveProject', { projectKey: nextKey }).catch(() => {});
+  };
+
   const handleSeedDemo = async () => {
     setSeeding(true);
     try {
@@ -138,13 +169,27 @@ function CockpitView({ initialProjectKey, projects = [] }) {
       setScopeMode('clinical');
       showToast(
         'success',
-        'CardioPulse v2.4 clinical scenario seeded (3 Confluence docs + 7 Jira issues + 3 intentional Class-C blockers).'
+        'Synthetic CardioPulse v2.4 demo seeded safely (3 Confluence docs + 7 Jira issues + 3 Class-C blockers; prior project certificates preserved).'
       );
       await loadAudit(projectKey, 'clinical');
     } catch (err) {
       showToast('error', err?.message || 'Failed to seed CardioPulse demo scenario.');
     } finally {
       setSeeding(false);
+    }
+  };
+
+  const handleVerifyCert = async (sha256) => {
+    try {
+      const res = await invoke('verifyCertificate', { projectKey: audit?.projectKey || projectKey, sha256 });
+      setVerifiedCerts((prev) => ({ ...prev, [sha256]: res }));
+      if (res?.valid) {
+        showToast('success', `SHA-256 verified! Independent recomputation matches ${sha256.slice(0, 12).toUpperCase()}.`);
+      } else {
+        showToast('error', res?.reason || 'SHA-256 verification failed!');
+      }
+    } catch (err) {
+      showToast('error', err?.message || 'Failed to verify certificate hash.');
     }
   };
 
@@ -156,44 +201,71 @@ function CockpitView({ initialProjectKey, projects = [] }) {
           projectKey,
           pageId: action.pageId,
           requirementKey: action.requirementKey,
+          determination: action.determination,
           rationale: action.rationale
         });
+        if (!res?.success) {
+          showToast('error', res?.message || 'Could not record ISO 14971 review.');
+          return;
+        }
         showToast(
-          'success',
-          `ISO 14971 review appended to Confluence (v${res.newVersion}) — Hazard Drift cleared for ${action.requirementKey}.`
+          res.clearsDrift ? 'success' : 'error',
+          `ISO 14971 review saved (${res.determination}) · Confluence v${res.newVersion} · Jira comment: ${res.steps?.jiraCommented ? 'ok' : 'failed'}${res.clearsDrift ? ' · Hazard Drift cleared.' : ' · Drift remains open until ACCEPTABLE.'}`
         );
       } else if (action.type === 'verify') {
-        await invoke('recordVerificationEvidence', {
+        const res = await invoke('recordVerificationEvidence', {
           projectKey,
           issueKey: action.issueKey,
           protocolId: action.protocolId,
           outcome: action.outcome,
           buildRef: action.buildRef,
-          notes: action.notes
+          evidenceRef: action.evidenceRef,
+          notes: action.notes,
+          closeJiraIssue: action.closeJiraIssue
         });
-        showToast('success', `Verification evidence (${action.protocolId} · ${action.outcome}) logged to ${action.issueKey}.`);
+        if (!res?.success) {
+          showToast('error', res?.message || 'Could not record verification evidence.');
+          return;
+        }
+        showToast(
+          action.outcome === 'PASSED' ? 'success' : 'error',
+          `Verification ${action.protocolId} (${action.outcome}, ${action.buildRef}) logged to ${action.issueKey} · Jira comment: ok · Transitioned: ${res.steps?.jiraTransitioned ? 'Done' : 'No'}.`
+        );
       } else if (action.type === 'capa') {
-        await invoke('mitigateCapa', {
+        const res = await invoke('mitigateCapa', {
           projectKey,
           issueKey: action.issueKey,
           mitigationSummary: action.mitigationSummary
         });
-        showToast('success', `Safety CAPA ${action.issueKey} mitigated & closed under FDA 21 CFR 820.100.`);
+        if (!res?.success) {
+          showToast('error', res?.message || 'Could not record CAPA mitigation.');
+          return;
+        }
+        showToast(
+          'success',
+          `Safety CAPA ${action.issueKey} mitigated · Jira comment: ok · Transitioned: ${res.steps?.jiraTransitioned ? 'Done' : 'Manual close required'}.`
+        );
       } else if (action.type === 'cert') {
         const res = await invoke('issueReleaseCertificate', {
           projectKey,
           releaseVersion: action.releaseVersion,
+          expectedSnapshotHash: action.expectedSnapshotHash,
           publishToConfluence: action.publishToConfluence
         });
         if (!res?.success) {
           showToast('error', res?.message || 'Release gate not yet cleared.');
-        } else {
-          showToast(
-            'success',
-            `SHA-256 Certificate ${res.certificate.sha256.slice(0, 12).toUpperCase()} minted and archived!`
-          );
-          setActiveTab('vault');
+          return;
         }
+        const confNote = res.steps?.confluenceRequested
+          ? res.steps?.confluencePublished
+            ? ' · Published to Confluence'
+            : ` · Confluence publish skipped (${res.steps?.confluencePublishError || 'unavailable'})`
+          : '';
+        showToast(
+          'success',
+          `SHA-256 Snapshot ${res.certificate.sha256.slice(0, 12).toUpperCase()} archived in KVS${confNote}.`
+        );
+        setActiveTab('vault');
       }
       setModal(null);
       await loadAudit(projectKey);
@@ -226,7 +298,8 @@ function CockpitView({ initialProjectKey, projects = [] }) {
     URL.revokeObjectURL(url);
   };
 
-  const canCertify = audit?.verdict === 'CLEARED_TO_SHIP';
+  const canCertify = Boolean(audit?.canCertify);
+  const allQueueFindings = [...(audit?.blockers || []), ...(audit?.warnings || [])];
   const featuredMcpIssueKey =
     audit?.requirements?.find((r) => r.driftedDocs?.length)?.key ||
     audit?.requirements?.find((r) => r.safetyClass === 'Class-C')?.key ||
@@ -235,7 +308,6 @@ function CockpitView({ initialProjectKey, projects = [] }) {
 
   return (
     <div className="cg-shell">
-      {/* Precision Surgical Navy Command Header */}
       <header className="cg-header">
         <div className="cg-header-inner">
           <div className="cg-brand">
@@ -245,10 +317,10 @@ function CockpitView({ initialProjectKey, projects = [] }) {
             <div>
               <h1 className="cg-brand-title">
                 ClinGate
-                <span className="cg-pill-zero-phi">IEC 62304 · ISO 14971 · ZERO PHI</span>
+                <span className="cg-pill-zero-phi">IEC 62304 · ISO 14971 · FDA QMSR · NON-PHI</span>
               </h1>
               <p className="cg-brand-sub">
-                <span>Build with clinical context. Ship with audit-grade confidence.</span>
+                <span>Medical device software traceability &amp; human release readiness assistant.</span>
                 {audit?.releaseVersion && (
                   <span className="cg-mono" style={{ color: '#5eead4' }}>
                     · Target: {audit.releaseVersion}
@@ -263,7 +335,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               <select
                 className="cg-select"
                 value={projectKey}
-                onChange={(e) => setProjectKey(e.target.value)}
+                onChange={(e) => handleProjectChange(e.target.value)}
                 aria-label="Select Jira Project"
               >
                 {projects.map((p) => (
@@ -280,7 +352,10 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               onClick={() => setScopeMode((prev) => (prev === 'clinical' ? 'all' : 'clinical'))}
               title="Toggle between IEC 62304 tagged clinical issues and all Jira issues in this project"
             >
-              Scope: {scopeMode === 'clinical' ? `Clinical (${audit?.counts?.scopedIssues ?? 0})` : `All Issues (${audit?.counts?.totalProjectIssues ?? 0})`}
+              Scope:{' '}
+              {scopeMode === 'clinical'
+                ? `Clinical (${audit?.counts?.scopedIssues ?? 0})`
+                : `All Issues (${audit?.counts?.totalProjectIssues ?? 0})`}
             </button>
 
             <button
@@ -309,13 +384,19 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               disabled={!canCertify || loading}
               title={
                 canCertify
-                  ? 'All IEC 62304 checks passed — mint SHA-256 Release Certificate'
-                  : 'Resolve all Class-C blockers and reach >= 85 score to certify release'
+                  ? 'All controls & complete scan verified — archive SHA-256 snapshot for human sign-off'
+                  : 'Resolve all blockers, warnings, and scan coverage gaps (>= 85 policy score) before archiving'
               }
-              onClick={() => setModal({ type: 'cert', releaseVersion: audit?.releaseVersion })}
+              onClick={() =>
+                setModal({
+                  type: 'cert',
+                  releaseVersion: audit?.releaseVersion,
+                  expectedSnapshotHash: audit?.snapshotFingerprint
+                })
+              }
             >
               <Lock size={14} />
-              Sign &amp; Certify Release
+              Archive Release Snapshot
             </button>
           </div>
         </div>
@@ -342,7 +423,6 @@ function CockpitView({ initialProjectKey, projects = [] }) {
           </div>
         ) : (
           <>
-            {/* Empty State Onboarding Banner if no clinical requirements yet */}
             {audit && audit.counts?.totalRequirements === 0 && (
               <div
                 className="cg-card"
@@ -356,16 +436,16 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
                   <div>
                     <div className="cg-eyebrow" style={{ color: '#5eead4', marginBottom: 4 }}>
-                      Quickstart for Judges &amp; Clinical QA Teams
+                      Quickstart &amp; Prerequisites (Jira + Confluence · Writable Space · Non-PHI Engineering Scope)
                     </div>
                     <h2 style={{ margin: '0 0 6px', fontSize: 18 }}>
                       No IEC 62304 requirements detected in project {audit.projectKey} yet
                     </h2>
-                    <p style={{ margin: 0, fontSize: 13, color: '#cbd5e1', maxWidth: 680 }}>
-                      Click <strong>Seed CardioPulse v2.4 Demo</strong> to automatically create 3 realistic Confluence
-                      Design Control documents (ISO 14971 Hazard Analysis, Verification Protocol, Release SOP) and 7 linked
-                      Jira requirements/verifications/CAPAs with 3 intentional Class-C blockers so you can experience the
-                      complete red-to-green audit workflow in 30 seconds.
+                    <p style={{ margin: 0, fontSize: 13, color: '#cbd5e1', maxWidth: 720 }}>
+                      Click <strong>Seed CardioPulse v2.4 Demo</strong> to safely create 3 synthetic Confluence Design
+                      Control documents and 7 linked Jira items with 3 intentional Class-C blockers (preserving any
+                      existing project snapshots/ledgers). Requires Jira + Confluence installed and at least one writable
+                      Confluence space. Never enter real patient PHI.
                     </p>
                   </div>
                   <button
@@ -376,16 +456,14 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     style={{ padding: '11px 18px', fontSize: 13.5 }}
                   >
                     <Sparkles size={16} />
-                    {seeding ? 'Generating Live Clinical Data…' : 'Seed CardioPulse v2.4 Demo'}
+                    {seeding ? 'Generating Synthetic Clinical Data…' : 'Seed CardioPulse v2.4 Demo'}
                   </button>
                 </div>
               </div>
             )}
 
-            {/* Hero 3-Column Precision Telemetry Band */}
             {audit && (
               <section className="cg-hero-grid">
-                {/* 1. Radial Gauge */}
                 <div className="cg-card">
                   <ConfidenceGauge
                     score={audit.score}
@@ -395,13 +473,16 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                   />
                 </div>
 
-                {/* 2. Deterministic 5-Pillar Formula */}
                 <div className="cg-card">
                   <div className="cg-card-header">
                     <div>
                       <div className="cg-eyebrow">Deterministic 5-Pillar Regulatory Formula</div>
                       <div style={{ fontSize: 12, color: '#6c8097' }}>
-                        Explainable rule engine · Zero black-box LLM guessing
+                        Explainable rule engine · Scan:{' '}
+                        <strong style={{ color: audit.scanCoverage?.complete ? '#059669' : '#dc2626' }}>
+                          {audit.scanCoverage?.complete ? 'COMPLETE' : 'INCOMPLETE'}
+                        </strong>{' '}
+                        ({audit.scanCoverage?.jiraFetched ?? 0} Jira · {audit.scanCoverage?.confluenceFetched ?? 0} Docs)
                       </div>
                     </div>
                     <span className="cg-mono" style={{ fontSize: 11, color: '#6c8097' }}>
@@ -431,61 +512,81 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                   </div>
                 </div>
 
-                {/* 3. Active Critical Blockers & Instant Remediation */}
+                {/* Unified Action Queue: Incomplete Scan + Critical Blockers + Warnings */}
                 <div className="cg-card">
                   <div className="cg-card-header">
                     <div className="cg-eyebrow">Release Gate Action Queue</div>
-                    <span className={`cg-badge ${audit.blockers?.length ? 'cg-badge-blocked' : 'cg-badge-cleared'}`}>
-                      {audit.blockers?.length ? `${audit.blockers.length} CRITICAL BLOCKS` : '0 BLOCKERS'}
+                    <span
+                      className={`cg-badge ${
+                        audit.blockers?.length || !audit.scanCoverage?.complete
+                          ? 'cg-badge-blocked'
+                          : audit.warnings?.length
+                            ? 'cg-badge-drifted'
+                            : 'cg-badge-cleared'
+                      }`}
+                    >
+                      {audit.blockers?.length
+                        ? `${audit.blockers.length} CRITICAL${audit.warnings?.length ? ` · ${audit.warnings.length} WARN` : ''}`
+                        : audit.warnings?.length
+                          ? `${audit.warnings.length} WARNING(S)`
+                          : '0 FINDINGS'}
                     </span>
                   </div>
 
-                  {audit.blockers?.length > 0 ? (
+                  {allQueueFindings.length > 0 ? (
                     <div className="cg-blocker-list">
-                      {audit.blockers.map((b) => (
-                        <div key={b.id} className={`cg-blocker-item ${b.code === 'HAZARD_DRIFT' ? 'is-drift' : ''}`}>
-                          <div className="cg-blocker-title">{b.title}</div>
-                          <div className="cg-blocker-detail">{b.detail}</div>
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                            {b.code === 'HAZARD_DRIFT' && (
-                              <button
-                                type="button"
-                                className="cg-btn cg-btn-amber-soft cg-btn-sm"
-                                onClick={() =>
-                                  setModal({
-                                    type: 'drift',
-                                    pageId: b.pageId,
-                                    pageTitle: b.pageTitle,
-                                    requirementKey: b.issueKey
-                                  })
-                                }
-                              >
-                                <FileWarning size={12} /> Re-Baseline in Confluence
-                              </button>
-                            )}
-                            {b.code === 'UNVERIFIED_REQUIREMENT' && (
-                              <button
-                                type="button"
-                                className="cg-btn cg-btn-danger-soft cg-btn-sm"
-                                onClick={() => setModal({ type: 'verify', issueKey: b.issueKey })}
-                              >
-                                <ClipboardCheck size={12} /> Log Verification Evidence
-                              </button>
-                            )}
-                            {b.code === 'OPEN_SAFETY_CAPA' && (
-                              <button
-                                type="button"
-                                className="cg-btn cg-btn-danger-soft cg-btn-sm"
-                                onClick={() => setModal({ type: 'capa', issueKey: b.issueKey })}
-                              >
-                                <ShieldCheck size={12} /> Record CAPA Mitigation
-                              </button>
-                            )}
+                      {allQueueFindings.map((f) => {
+                        const isWarn = f.severity !== 'CRITICAL';
+                        return (
+                          <div
+                            key={f.id}
+                            className={`cg-blocker-item ${f.code === 'HAZARD_DRIFT' || isWarn ? 'is-drift' : ''}`}
+                          >
+                            <div className="cg-blocker-title">
+                              [{f.severity}] {f.title}
+                            </div>
+                            <div className="cg-blocker-detail">{f.detail}</div>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              {f.code === 'HAZARD_DRIFT' && (
+                                <button
+                                  type="button"
+                                  className="cg-btn cg-btn-amber-soft cg-btn-sm"
+                                  onClick={() =>
+                                    setModal({
+                                      type: 'drift',
+                                      pageId: f.pageId,
+                                      pageTitle: f.pageTitle,
+                                      requirementKey: f.issueKey
+                                    })
+                                  }
+                                >
+                                  <FileWarning size={12} /> Record ISO 14971 Review
+                                </button>
+                              )}
+                              {f.code === 'UNVERIFIED_REQUIREMENT' && (
+                                <button
+                                  type="button"
+                                  className="cg-btn cg-btn-danger-soft cg-btn-sm"
+                                  onClick={() => setModal({ type: 'verify', issueKey: f.issueKey })}
+                                >
+                                  <ClipboardCheck size={12} /> Log Verification Evidence
+                                </button>
+                              )}
+                              {f.code === 'OPEN_SAFETY_CAPA' && (
+                                <button
+                                  type="button"
+                                  className="cg-btn cg-btn-danger-soft cg-btn-sm"
+                                  onClick={() => setModal({ type: 'capa', issueKey: f.issueKey })}
+                                >
+                                  <ShieldCheck size={12} /> Record CAPA Mitigation
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
-                  ) : audit.counts?.totalRequirements > 0 ? (
+                  ) : canCertify ? (
                     <div
                       style={{
                         padding: 18,
@@ -497,22 +598,48 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     >
                       <ShieldCheck size={28} color="#059669" style={{ marginBottom: 6 }} />
                       <div style={{ fontWeight: 700, color: '#065f46', marginBottom: 4 }}>
-                        All IEC 62304 &amp; ISO 14971 Controls Cleared!
+                        Cleared for Human Release Sign-Off
                       </div>
                       <div style={{ fontSize: 12, color: '#047857', marginBottom: 12 }}>
-                        Zero Class-C blockers remain. Ready to mint an immutable SHA-256 Design History File certificate.
+                        Complete scan verified with zero blockers and zero warnings. Ready to archive a recomputable
+                        SHA-256 snapshot.
                       </div>
                       <button
                         type="button"
                         className="cg-btn cg-btn-teal"
-                        onClick={() => setModal({ type: 'cert', releaseVersion: audit.releaseVersion })}
+                        onClick={() =>
+                          setModal({
+                            type: 'cert',
+                            releaseVersion: audit.releaseVersion,
+                            expectedSnapshotHash: audit.snapshotFingerprint
+                          })
+                        }
                       >
-                        <Lock size={14} /> Issue SHA-256 Certificate
+                        <Lock size={14} /> Archive SHA-256 Snapshot
                       </button>
+                    </div>
+                  ) : audit.counts?.totalRequirements > 0 ? (
+                    <div
+                      style={{
+                        padding: 16,
+                        borderRadius: 10,
+                        background: '#fffbeb',
+                        border: '1px solid #fde68a',
+                        textAlign: 'center'
+                      }}
+                    >
+                      <AlertTriangle size={24} color="#d97706" style={{ marginBottom: 6 }} />
+                      <div style={{ fontWeight: 700, color: '#92400e', marginBottom: 4 }}>
+                        {audit.verdictLabel}
+                      </div>
+                      <div style={{ fontSize: 12, color: '#b45309' }}>
+                        Score ({audit.score}/100) or scan completeness does not yet meet policy threshold ≥{' '}
+                        {audit.policyPassThreshold || 85}.
+                      </div>
                     </div>
                   ) : (
                     <div style={{ fontSize: 12.5, color: '#6c8097', padding: 12 }}>
-                      Seed a clinical demo scenario or tag Jira issues with <code className="cg-mono">class-c</code> and{' '}
+                      Seed the synthetic demo or tag Jira issues with <code className="cg-mono">class-c</code> and{' '}
                       <code className="cg-mono">iec-62304</code> to begin auditing.
                     </div>
                   )}
@@ -520,7 +647,6 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               </section>
             )}
 
-            {/* Navigation Tabs */}
             <nav className="cg-tabs">
               <button
                 type="button"
@@ -552,7 +678,6 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               </button>
             </nav>
 
-            {/* TAB 1: Interactive Traceability Topology + Node Inspector */}
             {activeTab === 'topology' && audit && (
               <div className="cg-topology-layout">
                 <TraceabilityGraph
@@ -567,7 +692,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                   </div>
                   {selectedNode ? (
                     <div>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
                         <span className="cg-badge cg-badge-navy">{selectedNode.key}</span>
                         <span className="cg-badge cg-badge-cobalt">{selectedNode.safetyClass}</span>
                         <span
@@ -581,6 +706,21 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         >
                           {selectedNode.status.toUpperCase()}
                         </span>
+                        {(selectedNode.meta?.issueKey || selectedNode.meta?.pageId) && (
+                          <button
+                            type="button"
+                            className="cg-btn cg-btn-outline cg-btn-sm"
+                            title="Copy exact Jira key or Confluence page ID"
+                            onClick={() =>
+                              copyText(
+                                `node-${selectedNode.id}`,
+                                selectedNode.meta?.issueKey || selectedNode.meta?.pageId
+                              )
+                            }
+                          >
+                            {copiedId === `node-${selectedNode.id}` ? <Check size={11} /> : <Copy size={11} />}
+                          </button>
+                        )}
                       </div>
 
                       <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>{selectedNode.title}</div>
@@ -603,19 +743,19 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                           }}
                         >
                           <div style={{ fontWeight: 700, color: '#0369a1', marginBottom: 3 }}>
-                            Teamwork Graph Provenance
+                            Teamwork Graph Provenance (Page {selectedNode.meta.pageId})
                           </div>
                           <div>
                             Owners:{' '}
                             {selectedNode.meta.owners.length
                               ? selectedNode.meta.owners.map((o) => o.name || o.id).join(', ')
-                              : 'Site owner indexed'}
+                              : 'Unknown / not yet indexed'}
                           </div>
                           <div>
                             Contributors:{' '}
                             {selectedNode.meta.contributors?.length
                               ? selectedNode.meta.contributors.map((c) => c.name || c.id).join(', ')
-                              : 'Verified'}
+                              : 'Unknown / not yet indexed'}
                           </div>
                         </div>
                       )}
@@ -632,8 +772,8 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                                 fontSize: 12,
                                 padding: 8,
                                 borderRadius: 7,
-                                background: '#fef2f2',
-                                border: '1px solid #fecaca',
+                                background: f.severity === 'CRITICAL' ? '#fef2f2' : '#fffbeb',
+                                border: `1px solid ${f.severity === 'CRITICAL' ? '#fecaca' : '#fde68a'}`,
                                 marginBottom: 6
                               }}
                             >
@@ -646,32 +786,40 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                       {selectedNode.meta?.kvsVerifications?.length > 0 && (
                         <div style={{ marginBottom: 10 }}>
                           <div className="cg-eyebrow" style={{ marginBottom: 5 }}>
-                            Verification Ledger Proof
+                            Verification Ledger History (Newest First)
                           </div>
-                          {selectedNode.meta.kvsVerifications.map((rec, i) => (
-                            <div
-                              key={i}
-                              style={{
-                                fontSize: 11.5,
-                                padding: 8,
-                                borderRadius: 7,
-                                background: '#ecfdf5',
-                                border: '1px solid #a7f3d0',
-                                marginBottom: 6
-                              }}
-                            >
-                              <div className="cg-mono" style={{ fontWeight: 700, color: '#047857' }}>
-                                {rec.protocolId} · {rec.outcome}
+                          {selectedNode.meta.kvsVerifications.slice(0, 4).map((rec, i) => {
+                            const isPass = String(rec.outcome).toUpperCase() === 'PASSED';
+                            return (
+                              <div
+                                key={i}
+                                style={{
+                                  fontSize: 11.5,
+                                  padding: 8,
+                                  borderRadius: 7,
+                                  background: isPass ? '#ecfdf5' : '#fef2f2',
+                                  border: `1px solid ${isPass ? '#a7f3d0' : '#fecaca'}`,
+                                  marginBottom: 6
+                                }}
+                              >
+                                <div
+                                  className="cg-mono"
+                                  style={{ fontWeight: 700, color: isPass ? '#047857' : '#b91c1c' }}
+                                >
+                                  {i === 0 ? '[LATEST] ' : ''}
+                                  {rec.protocolId} · {rec.outcome}
+                                </div>
+                                <div>Build: {rec.buildRef || 'unspecified'}</div>
+                                {rec.evidenceRef && <div className="cg-mono" style={{ fontSize: 10.5 }}>Ref: {rec.evidenceRef}</div>}
+                                <div style={{ color: '#43576f' }}>{rec.notes}</div>
                               </div>
-                              <div>Build: {rec.buildRef}</div>
-                              <div style={{ color: '#43576f' }}>{rec.notes}</div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 7, marginTop: 12 }}>
-                        {selectedNode.kind === 'VERIFICATION' && selectedNode.status === 'blocked' && (
+                        {selectedNode.kind === 'VERIFICATION' && (
                           <button
                             type="button"
                             className="cg-btn cg-btn-teal"
@@ -702,7 +850,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                               })
                             }
                           >
-                            <FileWarning size={14} /> Re-Baseline Hazard Doc in Confluence
+                            <FileWarning size={14} /> Record ISO 14971 Review
                           </button>
                         )}
                         {selectedNode.webUrl && (
@@ -711,7 +859,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                             className="cg-btn cg-btn-outline"
                             onClick={() => router.open(selectedNode.webUrl)}
                           >
-                            <ExternalLink size={14} /> Open in Atlassian
+                            <ExternalLink size={14} /> Open Source Record in Atlassian
                           </button>
                         )}
                       </div>
@@ -725,14 +873,13 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               </div>
             )}
 
-            {/* TAB 2: Requirement Traceability Matrix (RTM) */}
             {activeTab === 'matrix' && audit && (
               <div className="cg-card">
                 <div className="cg-card-header">
                   <div>
-                    <div className="cg-eyebrow">FDA 21 CFR 820.30 Design History File · Traceability Matrix</div>
+                    <div className="cg-eyebrow">FDA QMSR / ISO 13485 Design Control Traceability Matrix</div>
                     <div style={{ fontSize: 12, color: '#6c8097' }}>
-                      Real-time Requirement ↔ ISO 14971 Hazard ↔ Verification traceability table
+                      Real-time Requirement ↔ ISO 14971 Hazard ↔ Latest Verification Outcome
                     </div>
                   </div>
                   <button type="button" className="cg-btn cg-btn-primary cg-btn-sm" onClick={downloadReport}>
@@ -748,7 +895,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         <th>Safety Class</th>
                         <th>ISO 14971 Hazard Control</th>
                         <th>Drift Check</th>
-                        <th>Verification</th>
+                        <th>Latest Verification</th>
                         <th>Gate State</th>
                       </tr>
                     </thead>
@@ -762,7 +909,15 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                             <div>{r.summary}</div>
                           </td>
                           <td>
-                            <span className={`cg-badge ${r.safetyClass === 'Class-C' ? 'cg-badge-navy' : 'cg-badge-cobalt'}`}>
+                            <span
+                              className={`cg-badge ${
+                                r.safetyClass === 'Class-C'
+                                  ? 'cg-badge-navy'
+                                  : r.safetyClass === 'Unclassified'
+                                    ? 'cg-badge-drifted'
+                                    : 'cg-badge-cobalt'
+                              }`}
+                            >
                               {r.safetyClass}
                             </span>
                           </td>
@@ -788,7 +943,9 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                             {r.isVerified ? (
                               <span className="cg-badge cg-badge-cleared">PASSED</span>
                             ) : (
-                              <span className="cg-badge cg-badge-blocked">UNVERIFIED</span>
+                              <span className="cg-badge cg-badge-blocked">
+                                {r.latestVerificationSnapshots?.[0]?.outcome || 'UNVERIFIED'}
+                              </span>
                             )}
                           </td>
                           <td>
@@ -812,7 +969,6 @@ function CockpitView({ initialProjectKey, projects = [] }) {
               </div>
             )}
 
-            {/* TAB 3: Live Teamwork Graph Telemetry & Atlassian MCP Bridge */}
             {activeTab === 'graph' && audit && (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(440px, 1fr))', gap: 16 }}>
                 <div className="cg-card">
@@ -820,12 +976,21 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     <div>
                       <div className="cg-eyebrow">Live Atlassian Teamwork Graph Queries</div>
                       <div style={{ fontSize: 12, color: '#6c8097' }}>
-                        Executed via <code className="cg-mono">api.asUser().requestTeamworkGraph()</code>
+                        Executed via <code className="cg-mono">asUser().requestTeamworkGraph()</code> · Heartbeat:{' '}
+                        <strong>{audit.teamworkGraph?.heartbeatOk ? 'OK' : 'DOWN'}</strong> · Signals:{' '}
+                        <strong>{audit.teamworkGraph?.summary?.totalGraphSignals ?? 0}</strong>
                       </div>
                     </div>
-                    <span className={`cg-badge ${audit.teamworkGraph?.connected ? 'cg-badge-cleared' : 'cg-badge-cobalt'}`}>
-                      {audit.teamworkGraph?.summary?.queriesSucceeded ?? 0}/{audit.teamworkGraph?.summary?.queriesExecuted ?? 0} QUERIES OK
-                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <span className={`cg-badge ${audit.teamworkGraph?.connected ? 'cg-badge-cleared' : 'cg-badge-blocked'}`}>
+                        {audit.teamworkGraph?.summary?.queriesSucceeded ?? 0}/{audit.teamworkGraph?.summary?.queriesExecuted ?? 0} OK
+                      </span>
+                      {(audit.teamworkGraph?.summary?.forbiddenCount ?? 0) > 0 && (
+                        <span className="cg-badge cg-badge-blocked">
+                          {audit.teamworkGraph.summary.forbiddenCount} DENIED
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="cg-table-wrap">
@@ -839,27 +1004,28 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         </tr>
                       </thead>
                       <tbody>
-                        {(audit.teamworkGraph?.telemetry || []).map((t, idx) => (
-                          <tr key={idx}>
-                            <td className="cg-mono" style={{ fontSize: 11, fontWeight: 600, wordBreak: 'break-word' }}>
-                              {t.operationName}
-                              {!t.ok && t.error && (
-                                <div style={{ fontSize: 10, fontWeight: 400, color: '#9a3412', marginTop: 2 }}>
-                                  {t.error.slice(0, 90)}
-                                </div>
-                              )}
-                            </td>
-                            <td style={{ fontSize: 11, color: '#43576f', wordBreak: 'break-word' }}>{t.target}</td>
-                            <td>
-                              <span className={`cg-badge ${t.ok ? 'cg-badge-cleared' : 'cg-badge-drifted'}`}>
-                                {t.ok ? 'LIVE' : 'INDEXING'}
-                              </span>
-                            </td>
-                            <td className="cg-mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
-                              {t.latencyMs}ms
-                            </td>
-                          </tr>
-                        ))}
+                        {(audit.teamworkGraph?.telemetry || []).map((t, idx) => {
+                          const badge = twgStatusBadge(t);
+                          return (
+                            <tr key={idx}>
+                              <td className="cg-mono" style={{ fontSize: 11, fontWeight: 600, wordBreak: 'break-word' }}>
+                                {t.operationName}
+                                {!t.ok && t.error && (
+                                  <div style={{ fontSize: 10, fontWeight: 400, color: '#991b1b', marginTop: 2 }}>
+                                    {t.error.slice(0, 100)}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ fontSize: 11, color: '#43576f', wordBreak: 'break-word' }}>{t.target}</td>
+                              <td>
+                                <span className={`cg-badge ${badge.cls}`}>{badge.label}</span>
+                              </td>
+                              <td className="cg-mono" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+                                {t.latencyMs}ms
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -870,8 +1036,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     <div>
                       <div className="cg-eyebrow">Atlassian MCP (rovo:mcp) · IDE Coding Guardrails</div>
                       <div style={{ fontSize: 12, color: '#6c8097' }}>
-                        Exposed to Rovo Studio, Cursor, Claude Code &amp; Antigravity under tag{' '}
-                        <code className="cg-mono">clingate</code>
+                        Exposed under tag <code className="cg-mono">clingate</code> (enable app in Connected Apps for external IDEs)
                       </div>
                     </div>
                     <span className="cg-badge cg-badge-navy">
@@ -920,7 +1085,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         onClick={() =>
                           copyText(
                             'mcp-prompt',
-                            `Before editing firmware code for ${featuredMcpIssueKey}, call ClinGate MCP tool inspect-issue-guardrails to verify IEC 62304 safety class and ISO 14971 hazard limits.`
+                            `Before editing firmware code for ${featuredMcpIssueKey}, call ClinGate MCP tool inspect-issue-guardrails to verify IEC 62304 safety class, linked ISO 14971 hazard doc version, and latest verification outcome.`
                           )
                         }
                       >
@@ -929,68 +1094,133 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     </div>
                     <div className="cg-mono" style={{ lineHeight: 1.55, color: '#cbd5e1' }}>
                       &quot;Before editing firmware code for {featuredMcpIssueKey}, call ClinGate MCP tool
-                      inspect-issue-guardrails to verify IEC 62304 Class-C safety limits and ISO 14971 hazard drift.&quot;
+                      inspect-issue-guardrails to verify IEC 62304 safety class, linked ISO 14971 hazard doc version,
+                      and latest verification outcome.&quot;
                     </div>
                   </div>
                 </div>
               </div>
             )}
 
-            {/* TAB 4: Immutable SHA-256 Audit Certificate Vault */}
             {activeTab === 'vault' && audit && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {audit.certificates?.length > 0 ? (
-                  audit.certificates.map((cert) => (
-                    <div key={cert.sha256} className="cg-cert-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
-                        <div>
-                          <div className="cg-eyebrow" style={{ color: '#5eead4' }}>
-                            IEC 62304 / FDA 21 CFR 820.30 Signed Release Certificate
+                  audit.certificates.map((cert) => {
+                    const check = verifiedCerts[cert.sha256];
+                    const isExpanded = expandedCertHash === cert.sha256;
+                    return (
+                      <div key={cert.sha256} className="cg-cert-card">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+                          <div>
+                            <div className="cg-eyebrow" style={{ color: '#5eead4' }}>
+                              IEC 62304 / FDA QMSR Human Release Readiness Snapshot
+                            </div>
+                            <h3 style={{ margin: '4px 0 4px', fontSize: 18 }}>
+                              {cert.releaseVersion} · Score {cert.score}/100
+                            </h3>
+                            <div style={{ fontSize: 12, color: '#9bb3cc' }}>
+                              Recorded by <strong>{cert.issuedBy}</strong> on {new Date(cert.issuedAt).toUTCString()}
+                            </div>
                           </div>
-                          <h3 style={{ margin: '4px 0 4px', fontSize: 18 }}>
-                            {cert.releaseVersion} · Score {cert.score}/100
-                          </h3>
-                          <div style={{ fontSize: 12, color: '#9bb3cc' }}>
-                            Signed by <strong>{cert.issuedBy}</strong> on {new Date(cert.issuedAt).toUTCString()}
-                          </div>
-                        </div>
 
-                        <div style={{ display: 'flex', gap: 8 }}>
-                          <button
-                            type="button"
-                            className="cg-btn cg-btn-ghost-dark cg-btn-sm"
-                            onClick={() => copyText(cert.sha256, cert.sha256)}
-                          >
-                            {copiedId === cert.sha256 ? <Check size={12} /> : <Copy size={12} />} Copy SHA-256
-                          </button>
-                          {cert.confluenceUrl && (
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                             <button
                               type="button"
-                              className="cg-btn cg-btn-teal cg-btn-sm"
-                              onClick={() => router.open(cert.confluenceUrl)}
+                              className="cg-btn cg-btn-ghost-dark cg-btn-sm"
+                              onClick={() => handleVerifyCert(cert.sha256)}
                             >
-                              <ExternalLink size={12} /> Open Confluence DHF
+                              <CheckCircle2 size={12} color="#5eead4" /> Recompute &amp; Verify SHA-256
                             </button>
+                            <button
+                              type="button"
+                              className="cg-btn cg-btn-ghost-dark cg-btn-sm"
+                              onClick={() => copyText(cert.sha256, cert.sha256)}
+                            >
+                              {copiedId === cert.sha256 ? <Check size={12} /> : <Copy size={12} />} Copy Hash
+                            </button>
+                            {cert.evidenceSnapshot && (
+                              <button
+                                type="button"
+                                className="cg-btn cg-btn-ghost-dark cg-btn-sm"
+                                onClick={() => setExpandedCertHash(isExpanded ? '' : cert.sha256)}
+                              >
+                                {isExpanded ? 'Hide Evidence JSON' : 'Inspect Evidence Snapshot'}
+                              </button>
+                            )}
+                            {cert.confluenceUrl && (
+                              <button
+                                type="button"
+                                className="cg-btn cg-btn-teal cg-btn-sm"
+                                onClick={() => router.open(cert.confluenceUrl)}
+                              >
+                                <ExternalLink size={12} /> Open Confluence Snapshot
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="cg-cert-hash">
+                          <div>SNAPSHOT SHA-256: {cert.sha256}</div>
+                          {cert.snapshotFingerprint && (
+                            <div style={{ marginTop: 3, color: '#9bb3cc' }}>
+                              EVIDENCE SHA-256: {cert.snapshotFingerprint}
+                            </div>
                           )}
                         </div>
-                      </div>
 
-                      <div className="cg-cert-hash">SHA-256: {cert.sha256}</div>
+                        {check && (
+                          <div
+                            style={{
+                              padding: '7px 10px',
+                              borderRadius: 7,
+                              marginBottom: 10,
+                              fontSize: 12,
+                              background: check.valid ? 'rgba(5, 150, 105, 0.2)' : 'rgba(220, 38, 38, 0.25)',
+                              border: `1px solid ${check.valid ? '#10b981' : '#f87171'}`,
+                              color: check.valid ? '#a7f3d0' : '#fecaca'
+                            }}
+                          >
+                            {check.valid
+                              ? '✓ INDEPENDENT SHA-256 RECOMPUTATION MATCHED (Signed payload & nested evidence snapshot verified unmodified).'
+                              : `✕ VERIFICATION FAILED: ${check.reason || 'Hash mismatch detected.'}`}
+                          </div>
+                        )}
 
-                      <div style={{ display: 'flex', gap: 18, fontSize: 12, color: '#cbd5e1', flexWrap: 'wrap' }}>
-                        <span>Requirements Traced: <strong>{cert.requirementCount}</strong></span>
-                        <span>Class-C Controls: <strong>{cert.classCCount}</strong></span>
-                        <span>Design Docs Verified: <strong>{cert.docCount}</strong></span>
-                        <span>Standard: <strong>{cert.standard}</strong></span>
+                        {isExpanded && cert.evidenceSnapshot && (
+                          <pre
+                            className="cg-mono"
+                            style={{
+                              background: 'rgba(0, 0, 0, 0.42)',
+                              border: '1px solid rgba(148, 163, 184, 0.28)',
+                              borderRadius: 8,
+                              padding: 10,
+                              fontSize: 11,
+                              color: '#e2e8f0',
+                              overflowX: 'auto',
+                              maxHeight: 260,
+                              margin: '0 0 10px'
+                            }}
+                          >
+                            {JSON.stringify(cert.evidenceSnapshot, null, 2)}
+                          </pre>
+                        )}
+
+                        <div style={{ display: 'flex', gap: 18, fontSize: 12, color: '#cbd5e1', flexWrap: 'wrap' }}>
+                          <span>Requirements Traced: <strong>{cert.requirementCount}</strong></span>
+                          <span>Class-C Controls: <strong>{cert.classCCount}</strong></span>
+                          <span>Design Docs Verified: <strong>{cert.docCount}</strong></span>
+                          <span>Reference: <strong>{cert.standard}</strong></span>
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 ) : (
                   <div className="cg-card" style={{ padding: 36, textAlign: 'center', color: '#6c8097' }}>
                     <Lock size={28} style={{ marginBottom: 8, color: '#94a3b8' }} />
-                    <div style={{ fontWeight: 700, color: '#0c1b2e', marginBottom: 4 }}>No Release Certificates Minted Yet</div>
+                    <div style={{ fontWeight: 700, color: '#0c1b2e', marginBottom: 4 }}>No Release Snapshots Archived Yet</div>
                     <div style={{ fontSize: 12.5 }}>
-                      Clear all Class-C blockers to unlock deterministic SHA-256 Design History File certification.
+                      Achieve complete scan coverage with zero blockers and zero warnings to archive an independently
+                      verifiable SHA-256 snapshot for human release sign-off.
                     </div>
                   </div>
                 )}
@@ -1000,7 +1230,13 @@ function CockpitView({ initialProjectKey, projects = [] }) {
         )}
       </main>
 
-      <RemediationModal modal={modal} busy={busy} onClose={() => setModal(null)} onSubmit={handleModalSubmit} />
+      <RemediationModal
+        modal={modal}
+        busy={busy}
+        hasDemoSeed={Boolean(audit?.hasDemoSeed)}
+        onClose={() => setModal(null)}
+        onSubmit={handleModalSubmit}
+      />
     </div>
   );
 }

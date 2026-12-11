@@ -5,24 +5,34 @@ import RemediationModal from './RemediationModal.jsx';
 
 export default function ConfluenceRadarView({ contentId }) {
   const [data, setData] = useState(null);
+  const [selectedProjectKey, setSelectedProjectKey] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [modal, setModal] = useState(null);
   const [toast, setToast] = useState('');
   const [error, setError] = useState('');
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const res = await invoke('getConfluenceRadar', { pageId: contentId });
-      setData(res);
-    } catch (err) {
-      setError(err?.message || 'Failed to load ClinGate Confluence traceability radar.');
-    } finally {
-      setLoading(false);
-    }
-  }, [contentId]);
+  const load = useCallback(
+    async (explicitProjectKey = null) => {
+      setLoading(true);
+      setError('');
+      try {
+        const res = await invoke('getConfluenceRadar', {
+          pageId: contentId,
+          projectKey: explicitProjectKey || selectedProjectKey || null
+        });
+        setData(res);
+        if (res?.projectKey && !selectedProjectKey) {
+          setSelectedProjectKey(res.projectKey);
+        }
+      } catch (err) {
+        setError(err?.message || 'Failed to load ClinGate Confluence traceability radar.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [contentId, selectedProjectKey]
+  );
 
   useEffect(() => {
     load();
@@ -30,16 +40,24 @@ export default function ConfluenceRadarView({ contentId }) {
 
   const handleRemediation = async (action) => {
     setBusy(true);
+    setError('');
     try {
-      await invoke('remediateHazardDrift', {
+      const res = await invoke('remediateHazardDrift', {
         projectKey: data.projectKey,
         pageId: action.pageId,
         requirementKey: action.requirementKey,
+        determination: action.determination,
         rationale: action.rationale
       });
+      if (!res?.success) {
+        setError(res?.message || 'Could not record ISO 14971 review.');
+        return;
+      }
       setModal(null);
-      setToast('ISO 14971 Design Change Impact Review appended & synchronized.');
-      await load();
+      setToast(
+        `ISO 14971 review recorded (${res.determination}, Confluence v${res.newVersion}, Jira comment: ${res.steps?.jiraCommented ? 'ok' : 'failed'}).`
+      );
+      await load(data.projectKey);
     } catch (err) {
       setError(err?.message || 'Failed to re-baseline document.');
     } finally {
@@ -58,7 +76,7 @@ export default function ConfluenceRadarView({ contentId }) {
     );
   }
 
-  if (error) {
+  if (error && !data) {
     return (
       <div className="cg-compact-shell">
         <div className="cg-toast cg-toast-error">{error}</div>
@@ -67,7 +85,8 @@ export default function ConfluenceRadarView({ contentId }) {
   }
 
   return (
-    <div className="cg-compact-shell" style={{ maxWidth: 620 }}>
+    <div className="cg-compact-shell" style={{ maxWidth: 640 }}>
+      {error && <div className="cg-toast cg-toast-error">{error}</div>}
       {toast && <div className="cg-toast cg-toast-success">{toast}</div>}
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12 }}>
@@ -82,6 +101,42 @@ export default function ConfluenceRadarView({ contentId }) {
           {data.hasDrift ? `${data.activeDrifts.length} DRIFT ALERT` : 'SYNCHRONIZED'}
         </span>
       </div>
+
+      {data.projectAmbiguous && data.availableProjects?.length > 1 && (
+        <div
+          style={{
+            background: '#fffbeb',
+            border: '1px solid #fde68a',
+            borderRadius: 8,
+            padding: 10,
+            marginBottom: 12,
+            fontSize: 12
+          }}
+        >
+          <div style={{ fontWeight: 700, color: '#92400e', marginBottom: 6 }}>
+            Select Jira Project to Check Reverse Traceability
+          </div>
+          <select
+            className="cg-input cg-mono"
+            value={selectedProjectKey}
+            onChange={(e) => {
+              const key = e.target.value;
+              setSelectedProjectKey(key);
+              if (key) {
+                invoke('selectActiveProject', { projectKey: key }).catch(() => {});
+                load(key);
+              }
+            }}
+          >
+            <option value="">-- Choose Jira project --</option>
+            {data.availableProjects.map((p) => (
+              <option key={p.key} value={p.key}>
+                {p.key} — {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {data.activeDrifts?.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
@@ -103,29 +158,39 @@ export default function ConfluenceRadarView({ contentId }) {
                   })
                 }
               >
-                Approve ISO 14971 Re-Baseline
+                Record ISO 14971 Human Review
               </button>
             </div>
           ))}
         </div>
       )}
 
-      {/* Teamwork Graph Ownership */}
       <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: 8, padding: 10, marginBottom: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 700, color: '#0369a1', marginBottom: 4 }}>
-          <Users size={13} /> Teamwork Graph Document Provenance
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11.5, fontWeight: 700, color: '#0369a1', marginBottom: 4 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Users size={13} /> Teamwork Graph Document Provenance
+          </span>
+          <span className="cg-mono" style={{ fontSize: 10 }}>
+            {data.twgStatus === 'FORBIDDEN'
+              ? 'PERMISSION DENIED'
+              : data.twgStatus === 'LIVE_SIGNALS'
+                ? 'LIVE'
+                : data.twgStatus === 'LIVE_EMPTY'
+                  ? '0 INDEXED'
+                  : 'UNAVAILABLE'}
+          </span>
         </div>
         <div style={{ fontSize: 12, color: '#334155' }}>
           <strong>Owners:</strong>{' '}
-          {data.owners?.length ? data.owners.map((o) => o.name || o.id).join(', ') : 'Indexed via site ownership'} ·{' '}
+          {data.owners?.length ? data.owners.map((o) => o.name || o.id).join(', ') : 'Unknown / not yet indexed'} ·{' '}
           <strong>Contributors:</strong>{' '}
-          {data.contributors?.length ? data.contributors.map((c) => c.name || c.id).join(', ') : 'Verified'}
+          {data.contributors?.length ? data.contributors.map((c) => c.name || c.id).join(', ') : 'Unknown / not yet indexed'}
         </div>
       </div>
 
-      {/* Linked Jira Requirements */}
       <div className="cg-eyebrow" style={{ marginBottom: 6 }}>
         Linked Jira Software Requirements ({data.linkedRequirements?.length || 0})
+        {data.projectKey ? ` · Project ${data.projectKey}` : ''}
       </div>
       {data.linkedRequirements?.length > 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -167,7 +232,7 @@ export default function ConfluenceRadarView({ contentId }) {
         </div>
       )}
 
-      <RemediationModal modal={modal} busy={busy} onClose={() => setModal(null)} onSubmit={handleRemediation} />
+      <RemediationModal modal={modal} busy={busy} hasDemoSeed={false} onClose={() => setModal(null)} onSubmit={handleRemediation} />
     </div>
   );
 }

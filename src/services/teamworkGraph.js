@@ -2,7 +2,7 @@ import { asUser } from '@forge/api';
 
 /**
  * Execute a live Atlassian Teamwork Graph GraphQL curated query via asUser().requestTeamworkGraph.
- * Note: Atlassian Teamwork Graph requires operation names of the form `[company]_[operation]`.
+ * Explicitly separates HTTP 403 permission failures, gateway errors, empty results, and live signals.
  */
 async function executeTwgQuery(operationName, query, variables = {}) {
   const startedAt = Date.now();
@@ -12,6 +12,8 @@ async function executeTwgQuery(operationName, query, variables = {}) {
       return {
         operationName,
         ok: false,
+        status: 'ERROR',
+        httpStatus: 0,
         latencyMs: Date.now() - startedAt,
         data: null,
         error: 'requestTeamworkGraph unavailable in runtime'
@@ -43,10 +45,15 @@ async function executeTwgQuery(operationName, query, variables = {}) {
       const errMsg = errors
         ? errors.map((e) => e.message).join('; ')
         : payload?.message || payload?.raw || `HTTP ${httpStatus}`;
+      const isForbidden =
+        httpStatus === 401 ||
+        httpStatus === 403 ||
+        /forbidden|unauthorized|permission|scope/i.test(String(errMsg));
       console.warn(`[ClinGate TWG] ${operationName} failed (${httpStatus}): ${String(errMsg).slice(0, 260)}`);
       return {
         operationName,
         ok: false,
+        status: isForbidden ? 'FORBIDDEN' : 'ERROR',
         httpStatus,
         latencyMs: Date.now() - startedAt,
         data: payload?.data || null,
@@ -57,19 +64,24 @@ async function executeTwgQuery(operationName, query, variables = {}) {
     return {
       operationName,
       ok: true,
+      status: 'LIVE_EMPTY',
       httpStatus,
       latencyMs: Date.now() - startedAt,
       data: payload.data,
       error: null
     };
   } catch (err) {
-    console.warn(`[ClinGate TWG] ${operationName} exception:`, err?.message || String(err));
+    const msg = err?.message || String(err);
+    const isForbidden = /401|403|forbidden|unauthorized|permission/i.test(msg);
+    console.warn(`[ClinGate TWG] ${operationName} exception:`, msg);
     return {
       operationName,
       ok: false,
+      status: isForbidden ? 'FORBIDDEN' : 'ERROR',
+      httpStatus: isForbidden ? 403 : 500,
       latencyMs: Date.now() - startedAt,
       data: null,
-      error: (err?.message || String(err)).slice(0, 180)
+      error: msg.slice(0, 180)
     };
   }
 }
@@ -88,7 +100,7 @@ export function buildUserAri(accountId) {
 
 /**
  * Query Teamwork Graph with compliant `[company]_[operation]` GraphQL operation names
- * and validated curated schema fields for live organizational provenance.
+ * and truthful per-query status reporting (LIVE_SIGNALS vs LIVE_EMPTY vs FORBIDDEN vs ERROR).
  */
 export async function fetchTeamworkGraphContext({
   cloudId,
@@ -102,10 +114,12 @@ export async function fetchTeamworkGraphContext({
   const linkedPagesMap = {};
   const linkedExternalPrs = {};
   let userAssignedWorkItems = [];
+  let heartbeatOk = false;
 
   if (!cloudId) {
     return {
       connected: false,
+      heartbeatOk: false,
       cloudId: null,
       telemetry,
       pageOwnership,
@@ -114,8 +128,12 @@ export async function fetchTeamworkGraphContext({
       linkedExternalPrs,
       userAssignedWorkItems,
       summary: {
+        heartbeatOk: false,
         queriesExecuted: 0,
         queriesSucceeded: 0,
+        liveWithSignalsCount: 0,
+        forbiddenCount: 0,
+        errorCount: 0,
         totalGraphSignals: 0
       }
     };
@@ -130,7 +148,13 @@ export async function fetchTeamworkGraphContext({
       `query ClinGate_Heartbeat { echo(myString: "ClinGate-TWG-Connected") }`,
       {}
     ).then((res) => {
-      telemetry.push({ ...res, target: 'Teamwork Graph Gateway' });
+      heartbeatOk = Boolean(res.ok && res.data?.echo);
+      telemetry.push({
+        ...res,
+        status: res.ok ? 'LIVE_SIGNALS' : res.status,
+        signalCount: heartbeatOk ? 1 : 0,
+        target: 'Teamwork Graph Gateway'
+      });
     })
   );
 
@@ -153,17 +177,23 @@ export async function fetchTeamworkGraphContext({
     `;
     tasks.push(
       executeTwgQuery('ClinGate_UserWorkItems', userWorkQuery, { userId: userAri }).then((res) => {
-        telemetry.push({ ...res, target: `User (${accountId.slice(-8)})` });
         const edges = res.data?.atlassianUserAssignedJiraWorkItems?.edges || [];
         userAssignedWorkItems = edges
           .map((e) => e?.node)
           .filter(Boolean)
           .map((n) => ({ id: n.id, title: n.summary || n.id }));
+        const count = userAssignedWorkItems.length;
+        telemetry.push({
+          ...res,
+          status: res.ok ? (count > 0 ? 'LIVE_SIGNALS' : 'LIVE_EMPTY') : res.status,
+          signalCount: count,
+          target: `User (${accountId.slice(-8)})`
+        });
       })
     );
   }
 
-  // 3. Atomic Confluence Page Owners & Contributors queries (up to 3 clinical docs)
+  // 3. Atomic Confluence Page Owners & Contributors queries (up to 3 prioritized clinical docs)
   const targetPages = confluencePages.slice(0, 3);
   for (const page of targetPages) {
     const pageAri = buildConfluencePageAri(cloudId, page.id);
@@ -186,10 +216,16 @@ export async function fetchTeamworkGraphContext({
         }`,
         { id: pageAri }
       ).then((res) => {
-        telemetry.push({ ...res, target: shortTitle });
-        pageOwnership[String(page.id)] = (res.data?.confluencePageOwners?.edges || [])
+        const owners = (res.data?.confluencePageOwners?.edges || [])
           .map((e) => e?.node)
           .filter(Boolean);
+        pageOwnership[String(page.id)] = owners;
+        telemetry.push({
+          ...res,
+          status: res.ok ? (owners.length > 0 ? 'LIVE_SIGNALS' : 'LIVE_EMPTY') : res.status,
+          signalCount: owners.length,
+          target: shortTitle
+        });
       })
     );
 
@@ -210,10 +246,16 @@ export async function fetchTeamworkGraphContext({
         }`,
         { id: pageAri }
       ).then((res) => {
-        telemetry.push({ ...res, target: shortTitle });
-        pageContributors[String(page.id)] = (res.data?.confluencePageContributors?.edges || [])
+        const contributors = (res.data?.confluencePageContributors?.edges || [])
           .map((e) => e?.node)
           .filter(Boolean);
+        pageContributors[String(page.id)] = contributors;
+        telemetry.push({
+          ...res,
+          status: res.ok ? (contributors.length > 0 ? 'LIVE_SIGNALS' : 'LIVE_EMPTY') : res.status,
+          signalCount: contributors.length,
+          target: shortTitle
+        });
       })
     );
   }
@@ -236,10 +278,16 @@ export async function fetchTeamworkGraphContext({
         }`,
         { id: issueAri }
       ).then((res) => {
-        telemetry.push({ ...res, target: issue.key });
-        linkedExternalPrs[issue.key] = (res.data?.jiraWorkItemLinkedExternalPullRequests?.edges || [])
+        const prs = (res.data?.jiraWorkItemLinkedExternalPullRequests?.edges || [])
           .map((e) => e?.node)
           .filter(Boolean);
+        linkedExternalPrs[issue.key] = prs;
+        telemetry.push({
+          ...res,
+          status: res.ok ? (prs.length > 0 ? 'LIVE_SIGNALS' : 'LIVE_EMPTY') : res.status,
+          signalCount: prs.length,
+          target: issue.key
+        });
       })
     );
   }
@@ -247,6 +295,9 @@ export async function fetchTeamworkGraphContext({
   await Promise.all(tasks);
 
   const queriesSucceeded = telemetry.filter((t) => t.ok).length;
+  const liveWithSignalsCount = telemetry.filter((t) => t.status === 'LIVE_SIGNALS').length;
+  const forbiddenCount = telemetry.filter((t) => t.status === 'FORBIDDEN').length;
+  const errorCount = telemetry.filter((t) => t.status === 'ERROR').length;
   const totalGraphSignals =
     userAssignedWorkItems.length +
     Object.values(pageOwnership).reduce((acc, list) => acc + list.length, 0) +
@@ -256,6 +307,7 @@ export async function fetchTeamworkGraphContext({
 
   return {
     connected: queriesSucceeded > 0,
+    heartbeatOk,
     cloudId,
     telemetry,
     pageOwnership,
@@ -264,8 +316,12 @@ export async function fetchTeamworkGraphContext({
     linkedExternalPrs,
     userAssignedWorkItems,
     summary: {
+      heartbeatOk,
       queriesExecuted: telemetry.length,
       queriesSucceeded,
+      liveWithSignalsCount,
+      forbiddenCount,
+      errorCount,
       totalGraphSignals
     }
   };

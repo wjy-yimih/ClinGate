@@ -4,7 +4,7 @@ const COLUMN_META = [
   { layer: 0, title: '1 · ISO 14971 HAZARDS & SOPS', sub: 'Confluence Design Controls', x: 24 },
   { layer: 1, title: '2 · IEC 62304 REQUIREMENTS', sub: 'Jira Software Changes', x: 280 },
   { layer: 2, title: '3 · VERIFICATION & CAPA', sub: 'Test Evidence & Field Alerts', x: 536 },
-  { layer: 3, title: '4 · RELEASE AUDIT GATE', sub: 'SHA-256 Sign-Off', x: 792 }
+  { layer: 3, title: '4 · RELEASE AUDIT GATE', sub: 'SHA-256 Human Sign-Off', x: 792 }
 ];
 
 const NODE_W = 216;
@@ -40,10 +40,28 @@ function truncate(str, max) {
 
 export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, selectedNodeId, onSelectNode }) {
   const [hoveredId, setHoveredId] = useState(null);
+  const [blockersOnly, setBlockersOnly] = useState(false);
+
+  const visibleGraph = useMemo(() => {
+    if (!blockersOnly) return graph;
+    const problemNodes = new Set(
+      (graph.nodes || []).filter((n) => n.status !== 'compliant' || n.kind === 'RELEASE_GATE').map((n) => n.id)
+    );
+    // Keep neighbors directly connected to any non-compliant node so the blocking path stays complete
+    for (const edge of graph.edges || []) {
+      if (problemNodes.has(edge.from) || problemNodes.has(edge.to)) {
+        problemNodes.add(edge.from);
+        problemNodes.add(edge.to);
+      }
+    }
+    const nodes = (graph.nodes || []).filter((n) => problemNodes.has(n.id));
+    const edges = (graph.edges || []).filter((e) => problemNodes.has(e.from) && problemNodes.has(e.to));
+    return { nodes, edges };
+  }, [graph, blockersOnly]);
 
   const layout = useMemo(() => {
     const byLayer = { 0: [], 1: [], 2: [], 3: [] };
-    for (const node of graph.nodes || []) {
+    for (const node of visibleGraph.nodes || []) {
       const l = Math.max(0, Math.min(3, Number(node.layer) || 0));
       byLayer[l].push(node);
     }
@@ -67,18 +85,20 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
     }
 
     return { positions, width: 1032, height: Math.max(360, totalHeight) };
-  }, [graph]);
+  }, [visibleGraph]);
 
   const activeFocusId = hoveredId || selectedNodeId;
   const connectedIds = useMemo(() => {
     if (!activeFocusId) return null;
     const set = new Set([activeFocusId]);
-    for (const edge of graph.edges || []) {
+    for (const edge of visibleGraph.edges || []) {
       if (edge.from === activeFocusId) set.add(edge.to);
       if (edge.to === activeFocusId) set.add(edge.from);
     }
     return set;
-  }, [activeFocusId, graph.edges]);
+  }, [activeFocusId, visibleGraph.edges]);
+
+  const hasNonCompliant = (graph.nodes || []).some((n) => n.status !== 'compliant');
 
   if (!graph.nodes || graph.nodes.length === 0) {
     return (
@@ -100,8 +120,17 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
           gap: 10
         }}
       >
-        <div className="cg-eyebrow">Interactive Design Control Topology · Click Any Node To Inspect &amp; Remediate</div>
-        <div style={{ display: 'flex', gap: 14, fontSize: 11, color: '#43576f' }}>
+        <div className="cg-eyebrow">Interactive Design Control Topology · Click or Tab + Enter To Inspect</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 11, color: '#43576f', flexWrap: 'wrap' }}>
+          {hasNonCompliant && (
+            <button
+              type="button"
+              className={`cg-btn cg-btn-sm ${blockersOnly ? 'cg-btn-danger-soft' : 'cg-btn-outline'}`}
+              onClick={() => setBlockersOnly((prev) => !prev)}
+            >
+              {blockersOnly ? 'Showing Blocking Chain Only' : 'Focus Blocking Chain'}
+            </button>
+          )}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span style={{ width: 10, height: 3, background: '#059669', display: 'inline-block' }} /> Verified Trace
           </span>
@@ -119,17 +148,9 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
         viewBox={`0 0 ${layout.width} ${layout.height}`}
         style={{ minWidth: 880, display: 'block' }}
       >
-        {/* Column Headers */}
         {COLUMN_META.map((col) => (
           <g key={col.layer}>
-            <rect
-              x={col.x}
-              y={10}
-              width={NODE_W}
-              height={38}
-              rx={7}
-              fill="#081426"
-            />
+            <rect x={col.x} y={10} width={NODE_W} height={38} rx={7} fill="#081426" />
             <text
               x={col.x + 11}
               y={26}
@@ -146,8 +167,7 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
           </g>
         ))}
 
-        {/* Bezier Edges */}
-        {(graph.edges || []).map((edge) => {
+        {(visibleGraph.edges || []).map((edge) => {
           const fromPos = layout.positions[edge.from];
           const toPos = layout.positions[edge.to];
           if (!fromPos || !toPos) return null;
@@ -170,7 +190,6 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
           );
         })}
 
-        {/* Interactive Nodes */}
         {Object.values(layout.positions).map(({ node, x, y }) => {
           const colors = statusColors(node.status);
           const isSelected = node.id === selectedNodeId;
@@ -180,12 +199,22 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
             <g
               key={node.id}
               transform={`translate(${x}, ${y})`}
+              role="button"
+              tabIndex={0}
+              aria-label={`${node.key}: ${node.title} (${node.status})`}
               onClick={() => onSelectNode(node)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectNode(node);
+                }
+              }}
               onMouseEnter={() => setHoveredId(node.id)}
               onMouseLeave={() => setHoveredId(null)}
-              style={{ cursor: 'pointer', opacity: isDimmed ? 0.35 : 1, transition: 'opacity 0.18s ease' }}
+              onFocus={() => setHoveredId(node.id)}
+              onBlur={() => setHoveredId(null)}
+              style={{ cursor: 'pointer', outline: 'none', opacity: isDimmed ? 0.35 : 1, transition: 'opacity 0.18s ease' }}
             >
-              {/* Selection Halo */}
               {isSelected && (
                 <rect
                   x={-4}
@@ -206,10 +235,8 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
                 stroke={isSelected ? '#0284c7' : colors.stroke}
                 strokeWidth={isSelected ? 2 : 1.5}
               />
-              {/* Left Signal Strip */}
               <rect x={0} y={0} width={5} height={NODE_H} rx={3} fill={colors.stroke} />
 
-              {/* Key & Safety Class Pill */}
               <text
                 x={14}
                 y={20}
@@ -231,10 +258,9 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
                 fontWeight="700"
                 fontFamily="IBM Plex Mono, monospace"
               >
-                {node.safetyClass}
+                {truncate(node.safetyClass, 8)}
               </text>
 
-              {/* Title Line 1 */}
               <text
                 x={14}
                 y={40}
@@ -246,7 +272,6 @@ export default function TraceabilityGraph({ graph = { nodes: [], edges: [] }, se
                 {truncate(node.title, 28)}
               </text>
 
-              {/* Status Footer */}
               <circle
                 cx={18}
                 cy={58}

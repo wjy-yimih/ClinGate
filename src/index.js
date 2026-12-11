@@ -7,7 +7,9 @@ import {
   recordVerificationEvidence,
   mitigateCapa,
   issueReleaseCertificate,
-  runDemoSeed
+  runDemoSeed,
+  verifyStoredCertificate,
+  recordUserProjectSelection
 } from './services/auditOrchestrator.js';
 import { listProjects } from './services/jiraClient.js';
 
@@ -37,13 +39,22 @@ export const uiHandler = makeResolver({
     };
   },
 
+  selectActiveProject: async ({ payload, context }) => {
+    const meta = extractContextMeta(context);
+    return recordUserProjectSelection({
+      projectKey: payload?.projectKey || meta.projectKey,
+      siteUrl: meta.siteUrl
+    });
+  },
+
   getProjectAudit: async ({ payload, context }) => {
     const meta = extractContextMeta(context);
     return runProjectAudit({
       projectKey: payload?.projectKey || meta.projectKey,
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl,
-      scopeMode: payload?.scopeMode || 'clinical'
+      scopeMode: payload?.scopeMode || 'clinical',
+      releaseVersion: payload?.releaseVersion || null
     });
   },
 
@@ -60,6 +71,7 @@ export const uiHandler = makeResolver({
     const meta = extractContextMeta(context);
     return inspectConfluencePageContext({
       pageId: payload?.pageId || meta.contentId,
+      projectKey: payload?.projectKey || null,
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl
     });
@@ -79,7 +91,9 @@ export const uiHandler = makeResolver({
       projectKey: payload?.projectKey || meta.projectKey,
       pageId: payload?.pageId,
       requirementKey: payload?.requirementKey,
-      rationale: payload?.rationale
+      rationale: payload?.rationale,
+      determination: payload?.determination || 'NEEDS_REVIEW',
+      expectedVersion: payload?.expectedVersion ?? null
     });
   },
 
@@ -89,10 +103,11 @@ export const uiHandler = makeResolver({
       projectKey: payload?.projectKey || meta.projectKey,
       issueKey: payload?.issueKey,
       protocolId: payload?.protocolId,
-      outcome: payload?.outcome || 'PASSED',
+      outcome: payload?.outcome,
       buildRef: payload?.buildRef,
+      evidenceRef: payload?.evidenceRef || '',
       notes: payload?.notes,
-      closeJiraIssue: payload?.closeJiraIssue !== false
+      closeJiraIssue: payload?.closeJiraIssue === true
     });
   },
 
@@ -101,7 +116,8 @@ export const uiHandler = makeResolver({
     return mitigateCapa({
       projectKey: payload?.projectKey || meta.projectKey,
       issueKey: payload?.issueKey,
-      mitigationSummary: payload?.mitigationSummary
+      mitigationSummary: payload?.mitigationSummary,
+      closeJiraIssue: payload?.closeJiraIssue !== false
     });
   },
 
@@ -110,9 +126,19 @@ export const uiHandler = makeResolver({
     return issueReleaseCertificate({
       projectKey: payload?.projectKey || meta.projectKey,
       releaseVersion: payload?.releaseVersion,
-      publishToConfluence: payload?.publishToConfluence !== false,
+      expectedSnapshotHash: payload?.expectedSnapshotHash || null,
+      publishToConfluence: payload?.publishToConfluence === true,
+      spaceId: payload?.spaceId || null,
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl
+    });
+  },
+
+  verifyCertificate: async ({ payload, context }) => {
+    const meta = extractContextMeta(context);
+    return verifyStoredCertificate({
+      projectKey: payload?.projectKey || meta.projectKey,
+      sha256: payload?.sha256
     });
   }
 });
@@ -123,10 +149,15 @@ export const uiHandler = makeResolver({
  */
 export async function auditReleaseGateAction(payload, context) {
   const audit = await runProjectAudit({
-    projectKey: payload?.projectKey,
+    projectKey: payload?.projectKey || context?.extension?.project?.key || null,
     cloudId: context?.cloudId || null,
-    siteUrl: context?.siteUrl || ''
+    siteUrl: context?.siteUrl || '',
+    requireExplicitProject: true
   });
+
+  if (audit.needsProject || audit.error) {
+    return audit;
+  }
 
   return {
     projectKey: audit.projectKey,
@@ -134,21 +165,31 @@ export async function auditReleaseGateAction(payload, context) {
     standard: audit.standard,
     phiNotice: audit.phiNotice,
     shipConfidenceScore: audit.score,
+    policyPassThreshold: audit.policyPassThreshold,
     verdict: audit.verdict,
     verdictLabel: audit.verdictLabel,
+    canCertify: audit.canCertify,
+    scanCoverage: audit.scanCoverage,
     counts: audit.counts,
     pillars: audit.pillars,
     criticalBlockers: audit.blockers,
     warnings: audit.warnings,
     teamworkGraph: audit.teamworkGraph?.summary || null,
     snapshotFingerprint: audit.snapshotFingerprint,
-    latestCertificate: audit.certificates?.[0] || null
+    latestCertificate: audit.certificates?.[0]
+      ? {
+          sha256: audit.certificates[0].sha256,
+          releaseVersion: audit.certificates[0].releaseVersion,
+          issuedAt: audit.certificates[0].issuedAt,
+          issuedBy: audit.certificates[0].issuedBy
+        }
+      : null
   };
 }
 
 export async function inspectIssueGuardrailsAction(payload, context) {
   if (!payload?.issueKey) {
-    return { error: 'Missing required input: issueKey (e.g. PROJ-12).' };
+    return { ok: false, status: 'VALIDATION_ERROR', error: 'Missing required input: issueKey (e.g. PLAT-12).' };
   }
   return inspectSingleIssue({
     issueKey: payload.issueKey,
@@ -159,35 +200,49 @@ export async function inspectIssueGuardrailsAction(payload, context) {
 
 export async function remediateHazardDriftAction(payload) {
   if (!payload?.pageId || !payload?.requirementKey) {
-    return { error: 'Missing required inputs: pageId and requirementKey.' };
+    return {
+      success: false,
+      status: 'VALIDATION_ERROR',
+      error: 'Missing required inputs: pageId and requirementKey.'
+    };
   }
   return remediateHazardDrift({
     pageId: payload.pageId,
     requirementKey: payload.requirementKey,
-    rationale: payload.rationale
+    rationale: payload.rationale,
+    determination: payload.determination || 'NEEDS_REVIEW',
+    expectedVersion: payload.expectedVersion ?? null
   });
 }
 
 export async function recordVerificationEvidenceAction(payload) {
-  if (!payload?.issueKey || !payload?.protocolId || !payload?.outcome) {
-    return { error: 'Missing required inputs: issueKey, protocolId, and outcome.' };
+  if (!payload?.issueKey || !payload?.protocolId || !payload?.outcome || !payload?.buildRef || !payload?.notes) {
+    return {
+      success: false,
+      status: 'VALIDATION_ERROR',
+      error: 'Missing required inputs: issueKey, protocolId, outcome (PASSED|FAILED|CONDITIONAL), buildRef, and notes.'
+    };
   }
   return recordVerificationEvidence({
     issueKey: payload.issueKey,
     protocolId: payload.protocolId,
     outcome: payload.outcome,
     buildRef: payload.buildRef,
+    evidenceRef: payload.evidenceRef || '',
     notes: payload.notes,
-    closeJiraIssue: true
+    closeJiraIssue: payload.closeJiraIssue === true
   });
 }
 
 export async function issueReleaseCertificateAction(payload, context) {
   return issueReleaseCertificate({
-    projectKey: payload?.projectKey,
+    projectKey: payload?.projectKey || context?.extension?.project?.key || null,
     releaseVersion: payload?.releaseVersion,
-    publishToConfluence: payload?.publishToConfluence !== false,
+    expectedSnapshotHash: payload?.expectedSnapshotHash || null,
+    publishToConfluence: payload?.publishToConfluence === true,
+    spaceId: payload?.spaceId || null,
     cloudId: context?.cloudId || null,
-    siteUrl: context?.siteUrl || ''
+    siteUrl: context?.siteUrl || '',
+    requireExplicitProject: true
   });
 }

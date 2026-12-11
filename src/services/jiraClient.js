@@ -1,8 +1,5 @@
 import { asUser, route } from '@forge/api';
 
-/**
- * Safely parse JSON response from Forge product fetch calls.
- */
 async function parseJsonSafe(response) {
   const text = await response.text();
   if (!text) return null;
@@ -13,9 +10,6 @@ async function parseJsonSafe(response) {
   }
 }
 
-/**
- * Convert plain text paragraphs into Atlassian Document Format (ADF).
- */
 export function textToAdf(text) {
   const paragraphs = String(text || '')
     .split(/\n{2,}/)
@@ -35,22 +29,6 @@ export function textToAdf(text) {
   };
 }
 
-/**
- * Flatten an ADF document or string description into searchable plain text.
- */
-export function extractTextFromAdf(adf) {
-  if (!adf) return '';
-  if (typeof adf === 'string') return adf;
-  if (Array.isArray(adf)) return adf.map(extractTextFromAdf).join(' ');
-  const parts = [];
-  if (typeof adf.text === 'string') parts.push(adf.text);
-  if (adf.attrs?.url) parts.push(adf.attrs.url);
-  if (Array.isArray(adf.content)) {
-    parts.push(adf.content.map(extractTextFromAdf).join(' '));
-  }
-  return parts.join(' ').replace(/\s+/g, ' ').trim();
-}
-
 export async function getCurrentUser() {
   const res = await asUser().requestJira(route`/rest/api/3/myself`, {
     headers: { Accept: 'application/json' }
@@ -62,7 +40,7 @@ export async function getCurrentUser() {
 }
 
 export async function listProjects() {
-  const res = await asUser().requestJira(route`/rest/api/3/project/search?maxResults=25`, {
+  const res = await asUser().requestJira(route`/rest/api/3/project/search?maxResults=50`, {
     headers: { Accept: 'application/json' }
   });
   if (!res.ok) {
@@ -74,7 +52,9 @@ export async function listProjects() {
 }
 
 export async function getProjectDetails(projectKey) {
-  const res = await asUser().requestJira(route`/rest/api/3/project/${projectKey}`, {
+  const safeKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
+  if (!safeKey) return null;
+  const res = await asUser().requestJira(route`/rest/api/3/project/${safeKey}`, {
     headers: { Accept: 'application/json' }
   });
   if (!res.ok) {
@@ -84,56 +64,103 @@ export async function getProjectDetails(projectKey) {
 }
 
 /**
- * Fetch issues in a Jira project using the modern POST /rest/api/3/search/jql endpoint.
+ * Cursor-paginated Jira issue search via POST /rest/api/3/search/jql.
+ * Follows nextPageToken up to maxTotal and explicitly signals `truncated` when more issues exist.
  */
-export async function searchProjectIssues(projectKey, maxResults = 100) {
+export async function searchProjectIssues(projectKey, maxTotal = 500) {
   const safeProjectKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
   if (!safeProjectKey) {
     throw new Error('Invalid Jira project key.');
   }
-  const body = {
-    jql: `project = "${safeProjectKey}" ORDER BY created DESC`,
-    maxResults,
-    fields: [
-      'summary',
-      'description',
-      'status',
-      'priority',
-      'issuetype',
-      'labels',
-      'updated',
-      'created',
-      'assignee',
-      'issuelinks'
-    ]
-  };
 
-  const res = await asUser().requestJira(route`/rest/api/3/search/jql`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(body)
-  });
+  const allIssues = [];
+  let nextPageToken = null;
+  let truncated = false;
+  const pageSize = 100;
 
-  if (!res.ok) {
-    const err = await parseJsonSafe(res);
-    throw new Error(`Jira search failed (${res.status}): ${JSON.stringify(err)}`);
+  for (let page = 0; page < Math.ceil(maxTotal / pageSize) + 1; page++) {
+    const remaining = maxTotal - allIssues.length;
+    if (remaining <= 0) {
+      if (nextPageToken) truncated = true;
+      break;
+    }
+
+    const body = {
+      jql: `project = "${safeProjectKey}" ORDER BY created DESC`,
+      maxResults: Math.min(pageSize, remaining),
+      fields: [
+        'summary',
+        'description',
+        'status',
+        'priority',
+        'issuetype',
+        'labels',
+        'updated',
+        'created',
+        'assignee',
+        'issuelinks'
+      ]
+    };
+    if (nextPageToken) {
+      body.nextPageToken = nextPageToken;
+    }
+
+    const res = await asUser().requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body)
+    });
+
+    if (!res.ok) {
+      const err = await parseJsonSafe(res);
+      const e = new Error(`Jira search failed (${res.status}): ${JSON.stringify(err)}`);
+      e.status = res.status;
+      e.code = res.status === 403 ? 'FORBIDDEN' : res.status === 404 ? 'NOT_FOUND' : 'JIRA_ERROR';
+      throw e;
+    }
+
+    const data = await parseJsonSafe(res);
+    const batch = Array.isArray(data?.issues) ? data.issues : [];
+    allIssues.push(...batch);
+
+    nextPageToken = data?.nextPageToken || null;
+    if (!nextPageToken || data?.isLast === true || batch.length === 0) {
+      break;
+    }
+    if (allIssues.length >= maxTotal) {
+      truncated = true;
+      break;
+    }
   }
 
-  const data = await parseJsonSafe(res);
-  return data?.issues || [];
+  return {
+    issues: allIssues,
+    truncated,
+    totalFetched: allIssues.length
+  };
 }
 
 export async function getIssueByKey(issueKey) {
+  const normalizedKey = String(issueKey || '').trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9_]+-\d+$/.test(normalizedKey)) {
+    const e = new Error(`Invalid Jira issue key format: "${issueKey}" (expected e.g. PLAT-12).`);
+    e.code = 'INVALID_KEY';
+    throw e;
+  }
+
   const res = await asUser().requestJira(
-    route`/rest/api/3/issue/${issueKey}?fields=summary,description,status,priority,issuetype,labels,updated,created,assignee,issuelinks,project`,
+    route`/rest/api/3/issue/${normalizedKey}?fields=summary,description,status,priority,issuetype,labels,updated,created,assignee,issuelinks,project`,
     { headers: { Accept: 'application/json' } }
   );
   if (!res.ok) {
     const err = await parseJsonSafe(res);
-    throw new Error(`Failed to load Jira issue ${issueKey} (${res.status}): ${JSON.stringify(err)}`);
+    const e = new Error(`Failed to load Jira issue ${normalizedKey} (${res.status}): ${JSON.stringify(err)}`);
+    e.status = res.status;
+    e.code = res.status === 403 ? 'FORBIDDEN' : res.status === 404 ? 'NOT_FOUND' : 'JIRA_ERROR';
+    throw e;
   }
   return parseJsonSafe(res);
 }
@@ -142,9 +169,11 @@ export async function getIssueRemoteLinks(issueKey) {
   const res = await asUser().requestJira(route`/rest/api/3/issue/${issueKey}/remotelink`, {
     headers: { Accept: 'application/json' }
   });
-  if (!res.ok) return [];
+  if (!res.ok) {
+    return { links: [], ok: false, status: res.status };
+  }
   const data = await parseJsonSafe(res);
-  return Array.isArray(data) ? data : [];
+  return { links: Array.isArray(data) ? data : [], ok: true, status: res.status };
 }
 
 export async function createIssue({

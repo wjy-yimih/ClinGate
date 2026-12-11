@@ -1,76 +1,109 @@
 import React, { useState, useEffect } from 'react';
-import { X, ShieldCheck, FileWarning, ClipboardCheck, Lock } from 'lucide-react';
+import { X, ShieldCheck, FileWarning, ClipboardCheck, Lock, Sparkles } from 'lucide-react';
 
-export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
+export default function RemediationModal({ modal, busy, hasDemoSeed = false, onClose, onSubmit }) {
   const [rationale, setRationale] = useState('');
-  const [protocolId, setProtocolId] = useState('SVP-2.4-TC09');
+  const [determination, setDetermination] = useState('NEEDS_REVIEW');
+  const [protocolId, setProtocolId] = useState('');
   const [outcome, setOutcome] = useState('PASSED');
-  const [buildRef, setBuildRef] = useState('cardiopulse-fw-v2.4.0-rc2@e4f91b0');
+  const [buildRef, setBuildRef] = useState('');
+  const [evidenceRef, setEvidenceRef] = useState('');
   const [notes, setNotes] = useState('');
-  const [releaseVersion, setReleaseVersion] = useState('CardioPulse-v2.4.0-RC2');
+  const [closeJiraIssue, setCloseJiraIssue] = useState(false);
+  const [releaseVersion, setReleaseVersion] = useState('');
   const [publishToConfluence, setPublishToConfluence] = useState(true);
 
   useEffect(() => {
     if (!modal) return;
+    // Never auto-fabricate clinical test results or risk rationale on open
+    setRationale('');
+    setDetermination('NEEDS_REVIEW');
+    setProtocolId('');
+    setOutcome('PASSED');
+    setBuildRef('');
+    setEvidenceRef('');
+    setNotes('');
+    setCloseJiraIssue(false);
+    setReleaseVersion(modal.releaseVersion || '');
+    setPublishToConfluence(true);
+  }, [modal]);
+
+  if (!modal) return null;
+
+  const fillSyntheticDemoSample = () => {
     if (modal.type === 'drift') {
+      setDetermination('ACCEPTABLE');
       setRationale(
-        'ISO 14971 residual risk re-evaluated for 12.5 mL/hr closed-loop bolus upper bound. Dual-channel hardware flow watchdog and firmware clamp limits verified acceptable; no unacceptable patient hazard introduced.'
+        '[Synthetic Demo Review] ISO 14971 residual risk re-evaluated for 12.5 mL/hr closed-loop bolus upper bound. Dual-channel hardware watchdog and firmware clamps verified acceptable for CardioPulse v2.4 demo.'
       );
     } else if (modal.type === 'verify') {
       setProtocolId('SVP-2.4-TC09');
       setOutcome('PASSED');
       setBuildRef('cardiopulse-fw-v2.4.0-rc2@e4f91b0');
+      setEvidenceRef('DEMO-SYNTHETIC://hil-bench/SVP-2.4-TC09-run-42');
       setNotes(
-        'HIL safety boundary test executed across 5,000 fault-injection cycles at 12.5 mL/hr clamp ceiling. Zero over-infusion excursions; watchdog tripped within 42ms on synthetic pump runaway.'
+        '[Synthetic Demo Evidence] HIL safety boundary test passed across fault-injection cycles at 12.5 mL/hr upper clamp with zero over-infusion excursions.'
       );
+      setCloseJiraIssue(true);
     } else if (modal.type === 'capa') {
       setRationale(
-        'Verified 60Hz digital notch filter v2.4 firmware patch eliminates false-negative bradycardia suppression at 38 BPM under electrocautery stress bench test (500/500 cycles passed).'
+        '[Synthetic Demo Mitigation] Verified 60Hz digital notch filter v2.4 patch resolves false-negative bradycardia suppression at 38 BPM under electrocautery bench simulation.'
       );
-    } else if (modal.type === 'cert') {
-      setReleaseVersion(modal.releaseVersion || 'CardioPulse-v2.4.0-RC2');
-      setPublishToConfluence(true);
     }
-  }, [modal]);
-
-  if (!modal) return null;
+  };
 
   const titles = {
-    drift: { label: 'ISO 14971 Hazard Drift Re-Baseline', Icon: FileWarning },
+    drift: { label: 'ISO 14971 Hazard Drift Review', Icon: FileWarning },
     verify: { label: 'Record IEC 62304 Verification Evidence', Icon: ClipboardCheck },
-    capa: { label: 'FDA 21 CFR 820.100 CAPA Closure & Mitigation', Icon: ShieldCheck },
-    cert: { label: 'Sign & Issue SHA-256 Clinical Release Certificate', Icon: Lock }
+    capa: { label: 'FDA QMSR / ISO 13485 CAPA Mitigation', Icon: ShieldCheck },
+    cert: { label: 'Archive SHA-256 Release Readiness Snapshot', Icon: Lock }
   };
 
   const { label, Icon } = titles[modal.type] || titles.drift;
 
+  const canSubmit = (() => {
+    if (busy) return false;
+    if (modal.type === 'drift') return rationale.trim().length >= 12 && Boolean(determination);
+    if (modal.type === 'verify') {
+      return protocolId.trim().length > 0 && buildRef.trim().length > 0 && notes.trim().length >= 8;
+    }
+    if (modal.type === 'capa') return rationale.trim().length >= 12;
+    if (modal.type === 'cert') return releaseVersion.trim().length > 0;
+    return false;
+  })();
+
   const handleConfirm = () => {
+    if (!canSubmit) return;
     if (modal.type === 'drift') {
       onSubmit({
         type: 'drift',
         pageId: modal.pageId,
         requirementKey: modal.requirementKey,
-        rationale
+        determination,
+        rationale: rationale.trim()
       });
     } else if (modal.type === 'verify') {
       onSubmit({
         type: 'verify',
         issueKey: modal.issueKey,
-        protocolId,
+        protocolId: protocolId.trim(),
         outcome,
-        buildRef,
-        notes
+        buildRef: buildRef.trim(),
+        evidenceRef: evidenceRef.trim(),
+        notes: notes.trim(),
+        closeJiraIssue
       });
     } else if (modal.type === 'capa') {
       onSubmit({
         type: 'capa',
         issueKey: modal.issueKey,
-        mitigationSummary: rationale
+        mitigationSummary: rationale.trim()
       });
     } else if (modal.type === 'cert') {
       onSubmit({
         type: 'cert',
-        releaseVersion,
+        releaseVersion: releaseVersion.trim(),
+        expectedSnapshotHash: modal.expectedSnapshotHash || null,
         publishToConfluence
       });
     }
@@ -87,6 +120,7 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close modal"
             style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 2 }}
           >
             <X size={18} />
@@ -94,16 +128,60 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
         </div>
 
         <div className="cg-modal-body">
+          {hasDemoSeed && modal.type !== 'cert' && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '8px 10px',
+                borderRadius: 8,
+                background: '#f0f9ff',
+                border: '1px solid #bae6fd',
+                fontSize: 11.5,
+                color: '#0369a1'
+              }}
+            >
+              <span>Evaluating the synthetic CardioPulse v2.4 demo?</span>
+              <button
+                type="button"
+                className="cg-btn cg-btn-outline cg-btn-sm"
+                onClick={fillSyntheticDemoSample}
+              >
+                <Sparkles size={12} /> Fill Demo Sample
+              </button>
+            </div>
+          )}
+
           {modal.type === 'drift' && (
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
-                Appends an audit-stamped ISO 14971 Design Change Impact Review table directly to Confluence page{' '}
-                <strong className="cg-mono">{modal.pageTitle || modal.pageId}</strong> and posts an audit trail comment to{' '}
-                <strong className="cg-mono">{modal.requirementKey}</strong>.
+                Appends an audit-stamped ISO 14971 Design Change Impact Review table to Confluence page{' '}
+                <strong className="cg-mono">{modal.pageTitle || modal.pageId}</strong> and logs a comment on{' '}
+                <strong className="cg-mono">{modal.requirementKey}</strong>. Only an explicit{' '}
+                <strong>ACCEPTABLE</strong> human decision clears Hazard Drift.
               </div>
               <div className="cg-field">
-                <label>Clinical Risk Re-Evaluation Rationale</label>
-                <textarea className="cg-textarea" value={rationale} onChange={(e) => setRationale(e.target.value)} />
+                <label>Human Residual Risk Determination *</label>
+                <select
+                  className="cg-input cg-mono"
+                  value={determination}
+                  onChange={(e) => setDetermination(e.target.value)}
+                >
+                  <option value="NEEDS_REVIEW">NEEDS_REVIEW (Keeps drift open)</option>
+                  <option value="MITIGATION_REQUIRED">MITIGATION_REQUIRED (Keeps release blocked)</option>
+                  <option value="ACCEPTABLE">ACCEPTABLE (Clears Hazard Drift)</option>
+                </select>
+              </div>
+              <div className="cg-field">
+                <label>Human Clinical Engineering Rationale * (min 12 chars)</label>
+                <textarea
+                  className="cg-textarea"
+                  value={rationale}
+                  placeholder="Document why residual risk is acceptable or what mitigation is required..."
+                  onChange={(e) => setRationale(e.target.value)}
+                />
               </div>
             </>
           )}
@@ -111,43 +189,85 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
           {modal.type === 'verify' && (
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
-                Logs structured verification proof onto Jira issue <strong className="cg-mono">{modal.issueKey}</strong>,
-                records it in ClinGate&apos;s Forge KVS Verification Ledger, and transitions the issue to Done when PASSED.
+                Logs objective verification evidence onto Jira issue <strong className="cg-mono">{modal.issueKey}</strong>{' '}
+                and records it in ClinGate&apos;s Forge KVS Ledger. A newer <strong>FAILED</strong> or{' '}
+                <strong>CONDITIONAL</strong> record immediately supersedes any prior PASSED result.
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div className="cg-field">
-                  <label>Protocol ID</label>
-                  <input className="cg-input cg-mono" value={protocolId} onChange={(e) => setProtocolId(e.target.value)} />
+                  <label>Protocol ID *</label>
+                  <input
+                    className="cg-input cg-mono"
+                    value={protocolId}
+                    placeholder="e.g. SVP-2.4-TC09"
+                    onChange={(e) => setProtocolId(e.target.value)}
+                  />
                 </div>
                 <div className="cg-field">
-                  <label>Test Outcome</label>
+                  <label>Test Outcome *</label>
                   <select className="cg-input cg-mono" value={outcome} onChange={(e) => setOutcome(e.target.value)}>
                     <option value="PASSED">PASSED</option>
-                    <option value="CONDITIONAL">CONDITIONAL</option>
-                    <option value="FAILED">FAILED</option>
+                    <option value="FAILED">FAILED (Blocks Release)</option>
+                    <option value="CONDITIONAL">CONDITIONAL (Blocks Release)</option>
                   </select>
                 </div>
               </div>
-              <div className="cg-field">
-                <label>Firmware Build / Commit SHA</label>
-                <input className="cg-input cg-mono" value={buildRef} onChange={(e) => setBuildRef(e.target.value)} />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div className="cg-field">
+                  <label>Firmware Build / Commit SHA *</label>
+                  <input
+                    className="cg-input cg-mono"
+                    value={buildRef}
+                    placeholder="e.g. fw-v2.4.0-rc2@e4f91b0"
+                    onChange={(e) => setBuildRef(e.target.value)}
+                  />
+                </div>
+                <div className="cg-field">
+                  <label>Evidence Reference (CI / Bench Log)</label>
+                  <input
+                    className="cg-input cg-mono"
+                    value={evidenceRef}
+                    placeholder="e.g. CI-run-4821 or HIL-report-09"
+                    onChange={(e) => setEvidenceRef(e.target.value)}
+                  />
+                </div>
               </div>
               <div className="cg-field">
-                <label>Objective Bench / HIL Test Summary</label>
-                <textarea className="cg-textarea" value={notes} onChange={(e) => setNotes(e.target.value)} />
+                <label>Objective Bench / HIL Test Summary * (min 8 chars)</label>
+                <textarea
+                  className="cg-textarea"
+                  value={notes}
+                  placeholder="Enter observed verification metrics, cycle counts, and pass/fail findings..."
+                  onChange={(e) => setNotes(e.target.value)}
+                />
               </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={closeJiraIssue}
+                  disabled={outcome !== 'PASSED'}
+                  onChange={(e) => setCloseJiraIssue(e.target.checked)}
+                />
+                Also transition Jira issue to Done (only applies when outcome is PASSED)
+              </label>
             </>
           )}
 
           {modal.type === 'capa' && (
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
-                Records FDA 21 CFR 820.100 corrective &amp; preventive action containment proof on{' '}
-                <strong className="cg-mono">{modal.issueKey}</strong> and transitions the CAPA to closed.
+                Records human-verified CAPA containment &amp; mitigation evidence (FDA QMSR / ISO 13485; legacy 21 CFR
+                820.100) on <strong className="cg-mono">{modal.issueKey}</strong> and transitions the CAPA to closed.
+                Reopening the ticket in Jira automatically re-triggers the gate block.
               </div>
               <div className="cg-field">
-                <label>Verified CAPA Mitigation &amp; Containment Summary</label>
-                <textarea className="cg-textarea" value={rationale} onChange={(e) => setRationale(e.target.value)} />
+                <label>Verified CAPA Mitigation &amp; Containment Summary * (min 12 chars)</label>
+                <textarea
+                  className="cg-textarea"
+                  value={rationale}
+                  placeholder="Document root-cause fix, bench verification evidence, and containment scope..."
+                  onChange={(e) => setRationale(e.target.value)}
+                />
               </div>
             </>
           )}
@@ -155,14 +275,32 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
           {modal.type === 'cert' && (
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
-                Computes a deterministic <strong>SHA-256 cryptographic fingerprint</strong> over every traced requirement,
-                Confluence hazard doc version, and verification record, archiving it immutably in Forge KVS.
+                Archives a versioned, <strong>independently recomputable SHA-256 Release Readiness Snapshot</strong>{' '}
+                containing every requirement, Confluence hazard version, verification build/outcome, and CAPA status for
+                qualified QA/RA human sign-off.
               </div>
+              {modal.expectedSnapshotHash && (
+                <div
+                  className="cg-mono"
+                  style={{
+                    fontSize: 11,
+                    padding: '6px 9px',
+                    borderRadius: 6,
+                    background: '#f8fafd',
+                    border: '1px solid #d7e1ec',
+                    color: '#334155',
+                    wordBreak: 'break-all'
+                  }}
+                >
+                  Locked Evidence Hash: {modal.expectedSnapshotHash}
+                </div>
+              )}
               <div className="cg-field">
-                <label>Medical Software Release Version</label>
+                <label>Medical Software Release Version *</label>
                 <input
                   className="cg-input cg-mono"
                   value={releaseVersion}
+                  placeholder="e.g. CardioPulse-v2.4.0-RC2"
                   onChange={(e) => setReleaseVersion(e.target.value)}
                 />
               </div>
@@ -172,7 +310,7 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
                   checked={publishToConfluence}
                   onChange={(e) => setPublishToConfluence(e.target.checked)}
                 />
-                Also publish full IEC 62304 Traceability Audit Report to Confluence DHF
+                Also publish formatted Human Release Review Traceability Snapshot to Confluence
               </label>
             </>
           )}
@@ -182,7 +320,7 @@ export default function RemediationModal({ modal, busy, onClose, onSubmit }) {
           <button type="button" className="cg-btn cg-btn-outline" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button type="button" className="cg-btn cg-btn-teal" onClick={handleConfirm} disabled={busy}>
+          <button type="button" className="cg-btn cg-btn-teal" onClick={handleConfirm} disabled={!canSubmit}>
             {busy ? 'Executing in Atlassian Cloud...' : 'Confirm & Record'}
           </button>
         </div>
