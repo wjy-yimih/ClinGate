@@ -25,12 +25,12 @@ SCENES = [
         "title": "Fail-Closed Audit Gate & Interactive Blocking Chain",
         "screen_cue": "Open ClinGate Release Gate -> click Seed CardioPulse v2.4 Demo (non-destructive) -> show BLOCKED gauge, Focus Blocking Chain toggle, and Node Inspector",
         "text": (
-            "Inside Jira, our non-destructive CardioPulse v2.4 synthetic demo creates three Confluence design-control "
-            "documents and seven linked Jira issues while preserving any prior project snapshots. ClinGate runs "
-            "cursor-paginated scans across Jira and Confluence — refusing to sign off if coverage is ever incomplete. "
-            "Immediately, the deterministic five-pillar engine flags three Class-C blockers: hazard drift on REQ-102, "
-            "missing objective verification on VER-203, and open safety CAPA-09. Switching on Focus Blocking Chain "
-            "isolates the exact red and amber failure path across Confluence and Jira."
+            "Inside Jira, our non-destructive CardioPulse v2.4 synthetic demo binds a dedicated engineering Confluence space, "
+            "creates three design-control documents and seven linked Jira issues, and preserves any prior snapshots. "
+            "ClinGate runs fail-closed cursor-paginated scans across Jira and Confluence — refusing to sign off if coverage "
+            "is ever incomplete. Immediately, the deterministic five-pillar engine flags three Class-C blockers: hazard drift "
+            "on REQ-102, stale RC1 verification on VER-203 that cannot certify RC2, and open safety CAPA-09. Switching on "
+            "Focus Blocking Chain isolates the exact red and amber failure path across Confluence and Jira."
         ),
     },
     {
@@ -62,11 +62,11 @@ SCENES = [
         "title": "Fail-Closed Regression Check & Human-in-the-Loop Remediation",
         "screen_cue": "Log a synthetic FAILED test result on RC2 -> confirm gate stays BLOCKED -> record explicit human ACCEPTABLE ISO 14971 review, PASSED verification with buildRef, and CAPA closure -> reach 100/100 CLEARED FOR HUMAN SIGN-OFF",
         "text": (
-            "Watch ClinGate's fail-closed guardrail in action: when a newer FAILED test result is logged for release "
-            "candidate two, it immediately supersedes any older RC1 pass or Jira Done status — keeping the release "
-            "blocked across the UI, Rovo, and MCP. Next, a human reviewer records an explicit ACCEPTABLE ISO 14971 "
-            "design change review into Confluence, logs fresh PASSED HIL evidence with build SHA and reference ID on "
-            "VER-203, and closes CAPA-09. Every blocker clears, and the policy score climbs to 100 — Cleared for Human Sign-Off."
+            "Watch ClinGate's fail-closed release controls in action: VER-203 only holds an older RC1 pass, so RC2 stays "
+            "blocked — and any newer FAILED result immediately supersedes prior passes or Jira Done statuses. Next, a human "
+            "reviewer records an explicit ACCEPTABLE ISO 14971 design change review into Confluence, logs fresh RC2 PASSED "
+            "HIL evidence with build SHA and traceable evidence reference on VER-203, and closes CAPA-09 in Jira. Every "
+            "blocker clears, unlocking Cleared for Human Sign-Off."
         ),
     },
     {
@@ -74,10 +74,10 @@ SCENES = [
         "title": "Independently Recomputable SHA-256 Release Readiness Snapshot",
         "screen_cue": "Click Archive Release Snapshot -> open SHA-256 Audit Vault -> click Recompute & Verify SHA-256 and Inspect Evidence Snapshot -> open optional Confluence snapshot",
         "text": (
-            "Finally, one click archives a versioned SHA-256 Release Readiness Snapshot in Forge KVS, embedding every "
-            "traced requirement, Confluence page version, test build, outcome, and CAPA status. Clicking Recompute "
-            "and Verify SHA-256 proves independently that no nested evidence has been altered, with an optional "
-            "traceability snapshot published straight to Confluence for qualified QA sign-off."
+            "Finally, one click archives a schema v3.0 SHA-256 Release Readiness Snapshot in Forge KVS, embedding every "
+            "requirement, per-requirement hazard control link, Confluence page version, release-bound verification build "
+            "and evidence reference, and CAPA closure state. Clicking Recompute and Verify SHA-256 proves independently "
+            "that no raw evidence is missing or altered, with an optional traceability snapshot published to Confluence."
         ),
     },
     {

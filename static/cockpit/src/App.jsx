@@ -26,6 +26,8 @@ import RemediationModal from './components/RemediationModal.jsx';
 import IssueGuardrailView from './components/IssueGuardrailView.jsx';
 import ConfluenceRadarView from './components/ConfluenceRadarView.jsx';
 
+const FORGE_MCP_ENDPOINT = 'https://mcp.atlassian.com/forge/b5f08bae-171c-420e-b744-4ed9d099f9f3';
+
 const MCP_TOOLS_CATALOG = [
   {
     name: 'inspect-issue-guardrails',
@@ -35,7 +37,7 @@ const MCP_TOOLS_CATALOG = [
   {
     name: 'audit-release-gate',
     verb: 'GET',
-    purpose: 'Compute deterministic 100-pt Ship Confidence Score, scanCoverage completeness, blockers, warnings, and canCertify.'
+    purpose: 'Compute deterministic 100-pt Ship Confidence Score for a target release, scanCoverage, blockers, warnings, and canCertify.'
   },
   {
     name: 'remediate-hazard-drift',
@@ -45,12 +47,12 @@ const MCP_TOOLS_CATALOG = [
   {
     name: 'record-verification-evidence',
     verb: 'CREATE',
-    purpose: 'Log strict PASSED/FAILED/CONDITIONAL evidence (protocolId, buildRef, evidenceRef, notes) to Jira & KVS.'
+    purpose: 'Log strict PASSED/FAILED/CONDITIONAL evidence bound to releaseVersion, buildRef, and traceable evidenceRef.'
   },
   {
     name: 'issue-release-certificate',
     verb: 'CREATE',
-    purpose: 'Verify canCertify & snapshot hash, archive independently recomputable SHA-256 snapshot in KVS (Confluence opt-in).'
+    purpose: 'Verify canCertify & snapshot hash for releaseVersion, archive recomputable v3.0 SHA-256 snapshot in KVS.'
   }
 ];
 
@@ -99,7 +101,7 @@ function twgStatusBadge(t) {
   return { cls: 'cg-badge-drifted', label: 'ERROR' };
 }
 
-function CockpitView({ initialProjectKey, projects = [] }) {
+function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const [projectKey, setProjectKey] = useState(initialProjectKey || projects[0]?.key || '');
   const [scopeMode, setScopeMode] = useState('clinical');
   const [audit, setAudit] = useState(null);
@@ -162,6 +164,22 @@ function CockpitView({ initialProjectKey, projects = [] }) {
     invoke('selectActiveProject', { projectKey: nextKey }).catch(() => {});
   };
 
+  const handleBindConfluenceSpace = async (spaceId) => {
+    try {
+      const nextIds = spaceId ? [spaceId] : [];
+      await invoke('configureConfluenceScope', { projectKey, spaceIds: nextIds });
+      showToast(
+        'success',
+        spaceId
+          ? `Confluence scope locked to selected non-PHI engineering space (ID: ${spaceId}).`
+          : 'Confluence space binding cleared — ClinGate now reads linked pages only (zero site-wide enumeration).'
+      );
+      await loadAudit(projectKey, scopeMode);
+    } catch (err) {
+      showToast('error', err?.message || 'Failed to update Confluence space scope.');
+    }
+  };
+
   const handleSeedDemo = async () => {
     setSeeding(true);
     try {
@@ -218,6 +236,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
           issueKey: action.issueKey,
           protocolId: action.protocolId,
           outcome: action.outcome,
+          releaseVersion: action.releaseVersion,
           buildRef: action.buildRef,
           evidenceRef: action.evidenceRef,
           notes: action.notes,
@@ -229,7 +248,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
         }
         showToast(
           action.outcome === 'PASSED' ? 'success' : 'error',
-          `Verification ${action.protocolId} (${action.outcome}, ${action.buildRef}) logged to ${action.issueKey} · Jira comment: ok · Transitioned: ${res.steps?.jiraTransitioned ? 'Done' : 'No'}.`
+          `Verification ${action.protocolId} (${action.outcome} for ${action.releaseVersion}, ${action.buildRef}) logged to ${action.issueKey} · Jira comment: ok · Transitioned: ${res.steps?.jiraTransitioned ? 'Done' : 'No'}.`
         );
       } else if (action.type === 'capa') {
         const res = await invoke('mitigateCapa', {
@@ -300,6 +319,9 @@ function CockpitView({ initialProjectKey, projects = [] }) {
 
   const canCertify = Boolean(audit?.canCertify);
   const allQueueFindings = [...(audit?.blockers || []), ...(audit?.warnings || [])];
+  const demoIssueKeys = new Set(audit?.demoBatch?.issueKeys || []);
+  const demoPageIds = new Set(audit?.demoBatch?.pageIds || []);
+  const boundSpaceId = audit?.scanCoverage?.boundSpaceIds?.[0] || '';
   const featuredMcpIssueKey =
     audit?.requirements?.find((r) => r.driftedDocs?.length)?.key ||
     audit?.requirements?.find((r) => r.safetyClass === 'Class-C')?.key ||
@@ -341,6 +363,23 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                 {projects.map((p) => (
                   <option key={p.key} value={p.key}>
                     {p.key} — {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {spaces.length > 0 && (
+              <select
+                className="cg-select"
+                value={boundSpaceId}
+                onChange={(e) => handleBindConfluenceSpace(e.target.value)}
+                aria-label="Bind Non-PHI Confluence Engineering Space"
+                title="Technical privacy boundary: restrict Confluence reads to a specific non-PHI engineering space or linked pages only"
+              >
+                <option value="">Confluence: Linked Pages Only</option>
+                {spaces.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    Space: {s.name}
                   </option>
                 ))}
               </select>
@@ -482,7 +521,11 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         <strong style={{ color: audit.scanCoverage?.complete ? '#059669' : '#dc2626' }}>
                           {audit.scanCoverage?.complete ? 'COMPLETE' : 'INCOMPLETE'}
                         </strong>{' '}
-                        ({audit.scanCoverage?.jiraFetched ?? 0} Jira · {audit.scanCoverage?.confluenceFetched ?? 0} Docs)
+                        ({audit.scanCoverage?.jiraFetched ?? 0} Jira · {audit.scanCoverage?.confluenceFetched ?? 0} Docs ·{' '}
+                        {audit.scanCoverage?.confluenceScopeMode === 'BOUND_SPACE'
+                          ? 'Bound Space'
+                          : 'Linked Pages Only'}
+                        )
                       </div>
                     </div>
                     <span className="cg-mono" style={{ fontSize: 11, color: '#6c8097' }}>
@@ -556,7 +599,11 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                                       type: 'drift',
                                       pageId: f.pageId,
                                       pageTitle: f.pageTitle,
-                                      requirementKey: f.issueKey
+                                      requirementKey: f.issueKey,
+                                      isSyntheticDemoTarget: Boolean(
+                                        f.isSyntheticDemoItem ||
+                                          (demoIssueKeys.has(f.issueKey) && demoPageIds.has(String(f.pageId)))
+                                      )
                                     })
                                   }
                                 >
@@ -567,7 +614,14 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                                 <button
                                   type="button"
                                   className="cg-btn cg-btn-danger-soft cg-btn-sm"
-                                  onClick={() => setModal({ type: 'verify', issueKey: f.issueKey })}
+                                  onClick={() =>
+                                    setModal({
+                                      type: 'verify',
+                                      issueKey: f.issueKey,
+                                      releaseVersion: audit.releaseVersion,
+                                      isSyntheticDemoTarget: Boolean(f.isSyntheticDemoItem || demoIssueKeys.has(f.issueKey))
+                                    })
+                                  }
                                 >
                                   <ClipboardCheck size={12} /> Log Verification Evidence
                                 </button>
@@ -576,7 +630,13 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                                 <button
                                   type="button"
                                   className="cg-btn cg-btn-danger-soft cg-btn-sm"
-                                  onClick={() => setModal({ type: 'capa', issueKey: f.issueKey })}
+                                  onClick={() =>
+                                    setModal({
+                                      type: 'capa',
+                                      issueKey: f.issueKey,
+                                      isSyntheticDemoTarget: Boolean(f.isSyntheticDemoItem || demoIssueKeys.has(f.issueKey))
+                                    })
+                                  }
                                 >
                                   <ShieldCheck size={12} /> Record CAPA Mitigation
                                 </button>
@@ -823,7 +883,16 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                           <button
                             type="button"
                             className="cg-btn cg-btn-teal"
-                            onClick={() => setModal({ type: 'verify', issueKey: selectedNode.meta.issueKey })}
+                            onClick={() =>
+                              setModal({
+                                type: 'verify',
+                                issueKey: selectedNode.meta.issueKey,
+                                releaseVersion: audit.releaseVersion,
+                                isSyntheticDemoTarget: Boolean(
+                                  selectedNode.meta?.isSyntheticDemoItem || demoIssueKeys.has(selectedNode.meta.issueKey)
+                                )
+                              })
+                            }
                           >
                             <ClipboardCheck size={14} /> Log Verification Evidence
                           </button>
@@ -832,7 +901,15 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                           <button
                             type="button"
                             className="cg-btn cg-btn-teal"
-                            onClick={() => setModal({ type: 'capa', issueKey: selectedNode.meta.issueKey })}
+                            onClick={() =>
+                              setModal({
+                                type: 'capa',
+                                issueKey: selectedNode.meta.issueKey,
+                                isSyntheticDemoTarget: Boolean(
+                                  selectedNode.meta?.isSyntheticDemoItem || demoIssueKeys.has(selectedNode.meta.issueKey)
+                                )
+                              })
+                            }
                           >
                             <ShieldCheck size={14} /> Record CAPA Mitigation
                           </button>
@@ -846,7 +923,11 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                                 type: 'drift',
                                 pageId: selectedNode.meta.driftedDocs[0].pageId,
                                 pageTitle: selectedNode.meta.driftedDocs[0].pageTitle,
-                                requirementKey: selectedNode.meta.issueKey
+                                requirementKey: selectedNode.meta.issueKey,
+                                isSyntheticDemoTarget: Boolean(
+                                  demoIssueKeys.has(selectedNode.meta.issueKey) &&
+                                    demoPageIds.has(String(selectedNode.meta.driftedDocs[0].pageId))
+                                )
                               })
                             }
                           >
@@ -978,7 +1059,17 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                       <div style={{ fontSize: 12, color: '#6c8097' }}>
                         Executed via <code className="cg-mono">asUser().requestTeamworkGraph()</code> · Heartbeat:{' '}
                         <strong>{audit.teamworkGraph?.heartbeatOk ? 'OK' : 'DOWN'}</strong> · Signals:{' '}
-                        <strong>{audit.teamworkGraph?.summary?.totalGraphSignals ?? 0}</strong>
+                        <strong>{audit.teamworkGraph?.summary?.totalGraphSignals ?? 0}</strong> · Graph Owners Score:{' '}
+                        <strong>
+                          {audit.teamworkGraphMetrics?.graphOwnershipPoints ?? 0}/
+                          {audit.teamworkGraphMetrics?.maxGraphOwnershipPoints ?? 6}
+                        </strong>{' '}
+                        ({audit.teamworkGraphMetrics?.docsWithVerifiedOwners ?? 0}/
+                        {audit.teamworkGraphMetrics?.docsEvaluated ?? 0} docs · Scope:{' '}
+                        {audit.scanCoverage?.confluenceScopeMode === 'BOUND_SPACE'
+                          ? 'Bound Space'
+                          : 'Linked Pages Only'}
+                        )
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -1042,6 +1133,35 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                     <span className="cg-badge cg-badge-navy">
                       <Cpu size={12} /> 5 MCP TOOLS
                     </span>
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: '#f0f9ff',
+                      border: '1px solid #bae6fd',
+                      marginBottom: 12,
+                      fontSize: 11
+                    }}
+                  >
+                    <div style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      <div style={{ fontWeight: 700, color: '#0369a1' }}>Forge MCP Endpoint</div>
+                      <code className="cg-mono" style={{ color: '#0c1b2e', wordBreak: 'break-all' }}>
+                        {FORGE_MCP_ENDPOINT}
+                      </code>
+                    </div>
+                    <button
+                      type="button"
+                      className="cg-btn cg-btn-outline cg-btn-sm"
+                      onClick={() => copyText('mcp-url', FORGE_MCP_ENDPOINT)}
+                    >
+                      {copiedId === 'mcp-url' ? <Check size={12} /> : <Copy size={12} />} Copy URL
+                    </button>
                   </div>
 
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 14 }}>
@@ -1171,18 +1291,47 @@ function CockpitView({ initialProjectKey, projects = [] }) {
                         {check && (
                           <div
                             style={{
-                              padding: '7px 10px',
+                              padding: '8px 10px',
                               borderRadius: 7,
                               marginBottom: 10,
                               fontSize: 12,
-                              background: check.valid ? 'rgba(5, 150, 105, 0.2)' : 'rgba(220, 38, 38, 0.25)',
-                              border: `1px solid ${check.valid ? '#10b981' : '#f87171'}`,
-                              color: check.valid ? '#a7f3d0' : '#fecaca'
+                              background:
+                                check.valid && check.verificationStatus === 'VERIFIED'
+                                  ? 'rgba(5, 150, 105, 0.2)'
+                                  : check.verificationStatus === 'LEGACY_UNVERIFIABLE'
+                                    ? 'rgba(217, 119, 6, 0.24)'
+                                    : 'rgba(220, 38, 38, 0.25)',
+                              border: `1px solid ${
+                                check.valid && check.verificationStatus === 'VERIFIED'
+                                  ? '#10b981'
+                                  : check.verificationStatus === 'LEGACY_UNVERIFIABLE'
+                                    ? '#f59e0b'
+                                    : '#f87171'
+                              }`,
+                              color:
+                                check.valid && check.verificationStatus === 'VERIFIED'
+                                  ? '#a7f3d0'
+                                  : check.verificationStatus === 'LEGACY_UNVERIFIABLE'
+                                    ? '#fde68a'
+                                    : '#fecaca'
                             }}
                           >
-                            {check.valid
-                              ? '✓ INDEPENDENT SHA-256 RECOMPUTATION MATCHED (Signed payload & nested evidence snapshot verified unmodified).'
-                              : `✕ VERIFICATION FAILED: ${check.reason || 'Hash mismatch detected.'}`}
+                            <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                              {check.valid && check.verificationStatus === 'VERIFIED'
+                                ? '✓ INDEPENDENT SHA-256 RECOMPUTATION VERIFIED'
+                                : check.verificationStatus === 'LEGACY_UNVERIFIABLE'
+                                  ? '⚠ LEGACY SNAPSHOT FORMAT — MISSING RAW EVIDENCE (NOT VERIFIABLE)'
+                                  : `✕ VERIFICATION FAILED (${check.verificationStatus || 'ERROR'})`}
+                            </div>
+                            <div style={{ fontSize: 11.5, marginBottom: 4 }}>{check.reason}</div>
+                            <div className="cg-mono" style={{ fontSize: 10.5, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+                              <span>Payload Hash: {check.certHashMatches ? 'MATCH' : 'MISMATCH/MISSING'}</span>
+                              <span>Raw Evidence: {check.hasEvidenceSnapshot ? 'PRESENT' : 'MISSING'}</span>
+                              <span>
+                                Evidence Fingerprint:{' '}
+                                {check.snapshotHashMatches ? 'MATCH' : check.hasEvidenceSnapshot ? 'MISMATCH' : 'UNVERIFIABLE'}
+                              </span>
+                            </div>
                           </div>
                         )}
 
@@ -1233,7 +1382,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
       <RemediationModal
         modal={modal}
         busy={busy}
-        hasDemoSeed={Boolean(audit?.hasDemoSeed)}
+        isSyntheticDemoTarget={Boolean(modal?.isSyntheticDemoTarget)}
         onClose={() => setModal(null)}
         onSubmit={handleModalSubmit}
       />
@@ -1244,6 +1393,7 @@ function CockpitView({ initialProjectKey, projects = [] }) {
 export default function App() {
   const [ctx, setCtx] = useState(null);
   const [projects, setProjects] = useState([]);
+  const [spaces, setSpaces] = useState([]);
   const [bootError, setBootError] = useState('');
 
   useEffect(() => {
@@ -1262,6 +1412,7 @@ export default function App() {
           contentId: viewCtx?.extension?.content?.id || bootstrap?.contentId || ''
         });
         setProjects(bootstrap?.projects || []);
+        setSpaces(bootstrap?.spaces || []);
       } catch (err) {
         if (!mounted) return;
         setBootError(err?.message || 'Unable to connect to Atlassian Forge bridge.');
@@ -1297,5 +1448,5 @@ export default function App() {
     return <ConfluenceRadarView contentId={ctx.contentId} />;
   }
 
-  return <CockpitView initialProjectKey={ctx.projectKey} projects={projects} />;
+  return <CockpitView initialProjectKey={ctx.projectKey} projects={projects} spaces={spaces} />;
 }

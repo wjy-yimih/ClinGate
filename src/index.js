@@ -9,7 +9,9 @@ import {
   issueReleaseCertificate,
   runDemoSeed,
   verifyStoredCertificate,
-  recordUserProjectSelection
+  recordUserProjectSelection,
+  configureProjectConfluenceScope,
+  listAvailableConfluenceSpaces
 } from './services/auditOrchestrator.js';
 import { listProjects } from './services/jiraClient.js';
 
@@ -28,14 +30,21 @@ export const uiHandler = makeResolver({
   getBootstrapContext: async ({ context }) => {
     const meta = extractContextMeta(context);
     let projects = [];
+    let spaces = [];
     try {
       projects = await listProjects();
     } catch (err) {
       console.warn('Failed to list projects:', err.message);
     }
+    try {
+      spaces = await listAvailableConfluenceSpaces();
+    } catch (err) {
+      console.warn('Failed to list Confluence spaces:', err.message);
+    }
     return {
       ...meta,
-      projects: projects.map((p) => ({ key: p.key, name: p.name }))
+      projects: projects.map((p) => ({ key: p.key, name: p.name })),
+      spaces
     };
   },
 
@@ -44,6 +53,14 @@ export const uiHandler = makeResolver({
     return recordUserProjectSelection({
       projectKey: payload?.projectKey || meta.projectKey,
       siteUrl: meta.siteUrl
+    });
+  },
+
+  configureConfluenceScope: async ({ payload, context }) => {
+    const meta = extractContextMeta(context);
+    return configureProjectConfluenceScope({
+      projectKey: payload?.projectKey || meta.projectKey,
+      spaceIds: payload?.spaceIds || []
     });
   },
 
@@ -62,6 +79,7 @@ export const uiHandler = makeResolver({
     const meta = extractContextMeta(context);
     return inspectSingleIssue({
       issueKey: payload?.issueKey || meta.issueKey,
+      releaseVersion: payload?.releaseVersion || null,
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl
     });
@@ -104,8 +122,9 @@ export const uiHandler = makeResolver({
       issueKey: payload?.issueKey,
       protocolId: payload?.protocolId,
       outcome: payload?.outcome,
+      releaseVersion: payload?.releaseVersion,
       buildRef: payload?.buildRef,
-      evidenceRef: payload?.evidenceRef || '',
+      evidenceRef: payload?.evidenceRef,
       notes: payload?.notes,
       closeJiraIssue: payload?.closeJiraIssue === true
     });
@@ -150,6 +169,7 @@ export const uiHandler = makeResolver({
 export async function auditReleaseGateAction(payload, context) {
   const audit = await runProjectAudit({
     projectKey: payload?.projectKey || context?.extension?.project?.key || null,
+    releaseVersion: payload?.releaseVersion || null,
     cloudId: context?.cloudId || null,
     siteUrl: context?.siteUrl || '',
     requireExplicitProject: true
@@ -170,6 +190,7 @@ export async function auditReleaseGateAction(payload, context) {
     verdictLabel: audit.verdictLabel,
     canCertify: audit.canCertify,
     scanCoverage: audit.scanCoverage,
+    teamworkGraphMetrics: audit.teamworkGraphMetrics,
     counts: audit.counts,
     pillars: audit.pillars,
     criticalBlockers: audit.blockers,
@@ -193,6 +214,7 @@ export async function inspectIssueGuardrailsAction(payload, context) {
   }
   return inspectSingleIssue({
     issueKey: payload.issueKey,
+    releaseVersion: payload?.releaseVersion || null,
     cloudId: context?.cloudId || null,
     siteUrl: context?.siteUrl || ''
   });
@@ -216,19 +238,29 @@ export async function remediateHazardDriftAction(payload) {
 }
 
 export async function recordVerificationEvidenceAction(payload) {
-  if (!payload?.issueKey || !payload?.protocolId || !payload?.outcome || !payload?.buildRef || !payload?.notes) {
+  if (
+    !payload?.issueKey ||
+    !payload?.protocolId ||
+    !payload?.outcome ||
+    !payload?.releaseVersion ||
+    !payload?.buildRef ||
+    !payload?.evidenceRef ||
+    !payload?.notes
+  ) {
     return {
       success: false,
       status: 'VALIDATION_ERROR',
-      error: 'Missing required inputs: issueKey, protocolId, outcome (PASSED|FAILED|CONDITIONAL), buildRef, and notes.'
+      error:
+        'Missing required inputs: issueKey, protocolId, outcome (PASSED|FAILED|CONDITIONAL), releaseVersion, buildRef, evidenceRef, and notes.'
     };
   }
   return recordVerificationEvidence({
     issueKey: payload.issueKey,
     protocolId: payload.protocolId,
     outcome: payload.outcome,
+    releaseVersion: payload.releaseVersion,
     buildRef: payload.buildRef,
-    evidenceRef: payload.evidenceRef || '',
+    evidenceRef: payload.evidenceRef,
     notes: payload.notes,
     closeJiraIssue: payload.closeJiraIssue === true
   });

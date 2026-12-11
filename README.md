@@ -18,14 +18,15 @@ Medical device software releases stall QA/RA sign-off and notified-body audits f
 - AI coding tools inside IDEs generate firmware patches without knowing a ticket's **IEC 62304 safety class**, which Confluence hazard version was invalidated, or whether the current build failed HIL verification.
 
 ClinGate turns fractured Atlassian context into a strict, human-in-the-loop release gate:
-1. **Pre-Code Guardrails via Atlassian MCP (`rovo:mcp` + `mcp-skill/SKILL.md`)**: External AI coding clients (Cursor, Claude Code, Antigravity, Rovo Dev) query ClinGate's 5 tools to retrieve live IEC 62304 safety class (`Class-C / B / A / Unclassified`), linked Confluence `pageId` + version, drift status, and latest verification outcome *before* modifying firmware.
-2. **Cross-Product Traceability & Live Teamwork Graph (`jira:projectPage`, `jira:issuePanel`, `confluence:contentBylineItem`)**: Interactive keyboard-accessible 4-column SVG Design Control Topology with a **Focus Blocking Chain** filter, enriched by live `asUser().requestTeamworkGraph()` curated queries (`ClinGate_Heartbeat`, `ClinGate_UserWorkItems`, `ClinGate_PageOwners`, `ClinGate_PageContributors`, `ClinGate_LinkedExternalPRs`) with truthful per-query status (`LIVE (N)`, `LIVE (0)`, `403 DENIED`, `ERROR`).
+1. **Pre-Code Guardrails via Atlassian MCP (`rovo:mcp` + `mcp-skill/SKILL.md`)**: External AI coding clients (Cursor, Claude Code, Antigravity, Rovo Dev) connect via `https://mcp.atlassian.com/forge/b5f08bae-171c-420e-b744-4ed9d099f9f3` to query ClinGate's 5 tools and retrieve live IEC 62304 safety class (`Class-C / B / A / Unclassified`), linked Confluence `pageId` + version, drift status, and release-bound verification outcomes *before* modifying firmware.
+2. **Cross-Product Traceability & Live Teamwork Graph (`jira:projectPage`, `jira:issuePanel`, `confluence:contentBylineItem`)**: Interactive keyboard-accessible 4-column SVG Design Control Topology with a **Focus Blocking Chain** filter, cross-context Confluence HTML review reconciliation, and live `asUser().requestTeamworkGraph()` curated queries (`ClinGate_Heartbeat`, `ClinGate_UserWorkItems`, `ClinGate_PageOwners`, `ClinGate_PageContributors`, `ClinGate_LinkedExternalPRs`) with honest per-query badges (`LIVE (N)`, `LIVE (0)`, `403 DENIED`, `ERROR`) and honest ownership scoring (`SOP 0–4` + `Graph Owners 0–6`, zero artificial floor).
 3. **Fail-Closed Deterministic Gate Engine**:
-   - **Latest-result wins**: A newer `FAILED` or `CONDITIONAL` test result immediately supersedes any prior `PASSED` run or Jira `Done` status; *all* linked verification protocols must have current objective `PASSED` evidence.
-   - **Reopened CAPA detection**: Reopening a CAPA in Jira after prior closure immediately re-blocks release.
-   - **Explicit human decisions**: ISO 14971 reviews require substantive human rationale and an explicit determination (`ACCEPTABLE`, `MITIGATION_REQUIRED`, or `NEEDS_REVIEW`) — ClinGate never fabricates test results or auto-stamps `ACCEPTABLE`.
-   - **Incomplete-scan protection**: Cursor-paginated Jira (`nextPageToken`) and Confluence (`_links.next`) scans explicitly track `scanCoverage`; any truncation or read-permission error forces `INCOMPLETE_SCAN` and blocks snapshot archiving across UI, Rovo, and MCP.
-4. **Independently Recomputable SHA-256 Release Readiness Snapshots**: Once `canCertify === true` (`scanCoverage.complete`, policy score ≥ 85, zero blockers, zero warnings), ClinGate stores an individual KVS snapshot (`clingate:cert:<project>:<sha256>`) embedding the full canonical `evidenceSnapshot` (requirements, doc versions, verification builds/outcomes, CAPAs) with a live **Recompute & Verify SHA-256** button and optional Confluence snapshot publication for qualified QA/RA human sign-off.
+   - **Release-bound latest-result wins**: Every verification record must specify `releaseVersion`, `buildRef`, and traceable `evidenceRef` (≥ 4 chars). Prior `RC1 PASSED` runs or unbound legacy records can never certify `RC2`, newer `FAILED`/`CONDITIONAL` runs immediately override prior passes or Jira `Done` statuses, and *every* linked verification protocol must pass.
+   - **Exact key & control-code matching**: Full-token Jira key and `HAZ-XX` extraction eliminates substring false-positives (`QA-20` referencing `QA-10` can never falsely verify `QA-1` or `QA-101`).
+   - **Zero-window CAPA state machine**: Explicitly separates mitigation-recorded vs closed-in-Jira; any open or reopened CAPA conflicting with prior closure records immediately blocks release with zero time-window grace period.
+   - **Fail-closed cursor pagination & space privacy boundary**: Short-page-safe Jira (`nextPageToken`) and Confluence (`_links.next`) scans fail closed (`INCOMPLETE_SCAN`) on limit, round/time budget, duplicate cursor, or empty-page stalls. Confluence reads strictly stay within configured non-PHI engineering space(s) or `LINKED_PAGES_ONLY` (never enumerating arbitrary site-wide spaces).
+   - **Concurrency-safe independent KVS storage**: Per-event independent Forge KVS keys (`clingate:ver:*`, `clingate:haz:*`, `clingate:capa:*`, `clingate:cert:*`) with native `BEGINS_WITH` prefix queries prevent concurrent write loss and duplicate retries.
+4. **Independently Recomputable Schema v3.0 SHA-256 Release Readiness Snapshots**: Once `canCertify === true` (`scanCoverage.complete`, policy score ≥ 85, zero blockers, zero warnings), ClinGate archives an individual KVS snapshot embedding every requirement, per-requirement hazard control link (`hazardPageId`, `pageVersion`, `controlIds`, `reviewRecord`), verification release/build/evidenceRef, and CAPA state. `Recompute & Verify SHA-256` fails closed whenever raw `evidenceSnapshot` is missing or altered, and marks legacy v1.0 snapshots as unverifiable.
 
 ---
 
@@ -56,9 +57,9 @@ ClinGate never lets an LLM guess compliance scores. Every point is computed dete
 | --- | :---: | --- |
 | **1. ISO 14971 Hazard Coverage** | 30 | Ratio of scoped requirements traced to Confluence Hazard Analysis controls |
 | **2. Hazard Doc Freshness (Zero Drift)** | 25 | Linked Hazard docs have no unreviewed edits and an explicit human `ACCEPTABLE` decision |
-| **3. IEC 62304 Verification Closure** | 25 | *All* linked verification items hold a current `PASSED` objective record (newer `FAILED` overrides prior `PASSED` / `Done`) |
-| **4. Safety CAPA & Defect Clearance** | 10 | Resolution of open or reopened FDA QMSR / ISO 13485 safety-critical CAPAs |
-| **5. Teamwork Graph Accountability** | 10 | Live `requestTeamworkGraph` document owners/contributors & SOP governance |
+| **3. IEC 62304 Verification Closure** | 25 | *All* linked verification items hold current `PASSED` evidence bound to the target `releaseVersion` + traceable `evidenceRef` (RC1 passes never certify RC2; newer `FAILED` overrides prior `PASSED`/`Done`) |
+| **4. Safety CAPA & Defect Clearance** | 10 | Every safety-critical CAPA is closed (`Done`) in Jira; any open/reopened conflict immediately blocks with zero grace window |
+| **5. Governance & Teamwork Graph Ownership** | 10 | Split honestly into SOP/Protocol Governance (0–4 pts) + Verified Teamwork Graph Owners (0–6 pts; `0/6` when Graph is unavailable/403 — zero artificial floor) |
 
 **Shared Cross-Channel Gate (`UI`, `Rovo Agent`, `Atlassian MCP`)**:
 - `canCertify === true` **only** when `scanCoverage.complete === true`, `score >= 85`, `blockers.length === 0`, and `warnings.length === 0`.
@@ -75,7 +76,7 @@ npm --prefix static/cockpit install
 # 2. Build Custom UI bundle (self-hosted fonts, zero external CDN egress)
 npm run build:ui
 
-# 3. Run deterministic compliance engine & adversarial counterexample unit tests (13 tests)
+# 3. Run deterministic compliance engine & service hardening tests (25 tests)
 npm test
 
 # 4. Lint, deploy & install onto Atlassian Forge site (Jira + Confluence)

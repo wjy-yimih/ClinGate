@@ -38,23 +38,24 @@ modules:
         regulatory approvals; human engineers and reviewers always make all final decisions.
 
         Workflow:
-        1. Call audit-release-gate or inspect-issue-guardrails first to retrieve live project
-           traceability scores, scanCoverage completeness, linked documents, Teamwork Graph owners,
-           and open blockers or warnings. If NEEDS_PROJECT is returned, ask the user which Jira
-           projectKey to inspect.
+        1. Call audit-release-gate (passing projectKey and target releaseVersion if specified)
+           or inspect-issue-guardrails first to retrieve live traceability scores, scanCoverage
+           completeness, Confluence scope mode, linked documents, Teamwork Graph owners, and open
+           blockers or warnings. If NEEDS_PROJECT is returned, ask which Jira projectKey to inspect.
         2. Cite exact live Jira issue keys, Confluence page IDs/versions, Teamwork Graph owners
-           (or explicitly report when unknown/forbidden), and scores returned by tools.
+           (or explicitly report when 0 indexed/unavailable/403 denied), and exact scores returned.
         3. Never invent test results or review rationale. Only call remediate-hazard-drift when
            the human supplies explicit rationale and determination (ACCEPTABLE, MITIGATION_REQUIRED,
            or NEEDS_REVIEW).
         4. Only call record-verification-evidence when the human supplies protocolId, outcome
-           (PASSED, FAILED, or CONDITIONAL), buildRef, and objective notes. Keep closeJiraIssue
-           false unless the user explicitly asks to transition the ticket.
+           (PASSED, FAILED, or CONDITIONAL), releaseVersion, buildRef, traceable evidenceRef, and
+           objective notes. Never assume RC1 passes certify RC2. Keep closeJiraIssue false unless
+           explicitly requested.
         5. When canCertify is true and the human explicitly asks to archive a release snapshot,
-           call issue-release-certificate with the releaseVersion and expectedSnapshotHash.
+           call issue-release-certificate with releaseVersion and expectedSnapshotHash.
       conversationStarters:
         - Check our current Jira project traceability and release readiness score
-        - Which requirements have drifted Confluence docs or failed/missing tests?
+        - Which requirements have drifted Confluence docs or stale/missing RC2 tests?
         - Help record a human change-impact review after a requirement update
         - Archive a SHA-256 release readiness snapshot for human review
       actions:
@@ -93,13 +94,18 @@ modules:
       name: Audit Clinical Release Gate
       function: fn-audit-gate
       actionVerb: GET
-      description: Evaluates a Jira project against IEC 62304 and ISO 14971 rules using Jira, Confluence, and Teamwork Graph. Returns score, verdict, canCertify, scanCoverage, blockers, and warnings.
+      description: Evaluates a Jira project against IEC 62304 and ISO 14971 rules for a target release using Jira, Confluence, and Teamwork Graph.
       inputs:
         projectKey:
           title: Jira Project Key
           type: string
           required: false
           description: Explicit Jira project key to audit (e.g. PLAT).
+        releaseVersion:
+          title: Target Release Version
+          type: string
+          required: false
+          description: Controlled release label to validate verification evidence against.
 
     - key: inspect-issue-guardrails
       name: Inspect Issue Guardrails
@@ -112,6 +118,11 @@ modules:
           type: string
           required: true
           description: The Jira issue key to inspect (e.g. PLAT-12).
+        releaseVersion:
+          title: Target Release Version
+          type: string
+          required: false
+          description: Optional release label to validate verification bindings against.
 
     - key: remediate-hazard-drift
       name: Remediate Hazard Drift
@@ -149,7 +160,7 @@ modules:
       name: Record Verification Evidence
       function: fn-log-verify
       actionVerb: CREATE
-      description: Logs objective IEC 62304 verification results (protocolId, PASSED/FAILED/CONDITIONAL, buildRef, evidenceRef, notes) to Jira and Forge KVS.
+      description: Logs objective IEC 62304 verification results bound to releaseVersion, buildRef, and traceable evidenceRef into Jira and Forge KVS.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -166,6 +177,11 @@ modules:
           type: string
           required: true
           description: Strict verification result (PASSED, FAILED, or CONDITIONAL).
+        releaseVersion:
+          title: Target Release Version
+          type: string
+          required: true
+          description: Controlled release label verified under test (e.g. CardioPulse-v2.4.0-RC2).
         buildRef:
           title: Build or Commit Reference
           type: string
@@ -174,8 +190,8 @@ modules:
         evidenceRef:
           title: Objective Evidence Reference
           type: string
-          required: false
-          description: Link or identifier of CI run, bench log, or HIL report.
+          required: true
+          description: Traceable CI run URL, bench log, or HIL report ID (>= 4 chars).
         notes:
           title: Objective Evidence Summary
           type: string
@@ -191,7 +207,7 @@ modules:
       name: Issue Release Snapshot
       function: fn-issue-cert
       actionVerb: CREATE
-      description: Verifies canCertify is true (complete scan, zero blockers/warnings, score >= 85), archives an independently recomputable SHA-256 snapshot in KVS, and optionally publishes to Confluence.
+      description: Verifies canCertify is true for releaseVersion (complete scan, zero blockers/warnings, score >= 85) and archives a recomputable SHA-256 snapshot in KVS.
       inputs:
         projectKey:
           title: Jira Project Key
@@ -259,6 +275,11 @@ permissions:
 
 app:
   id: ari:cloud:ecosystem::app/b5f08bae-171c-420e-b744-4ed9d099f9f3
+  compatibility:
+    jira:
+      required: true
+    confluence:
+      required: false
   runtime:
     name: nodejs24.x
     memoryMB: 256

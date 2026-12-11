@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, ShieldCheck, FileWarning, ClipboardCheck, Lock, Sparkles } from 'lucide-react';
 
-export default function RemediationModal({ modal, busy, hasDemoSeed = false, onClose, onSubmit }) {
+export default function RemediationModal({ modal, busy, isSyntheticDemoTarget = false, onClose, onSubmit }) {
   const [rationale, setRationale] = useState('');
   const [determination, setDetermination] = useState('NEEDS_REVIEW');
   const [protocolId, setProtocolId] = useState('');
@@ -30,6 +30,10 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
 
   if (!modal) return null;
 
+  const showDemoSampleBtn = Boolean(
+    (isSyntheticDemoTarget || modal.isSyntheticDemoTarget) && modal.type !== 'cert'
+  );
+
   const fillSyntheticDemoSample = () => {
     if (modal.type === 'drift') {
       setDetermination('ACCEPTABLE');
@@ -39,10 +43,11 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
     } else if (modal.type === 'verify') {
       setProtocolId('SVP-2.4-TC09');
       setOutcome('PASSED');
+      setReleaseVersion(modal.releaseVersion || 'CardioPulse-v2.4.0-RC2');
       setBuildRef('cardiopulse-fw-v2.4.0-rc2@e4f91b0');
-      setEvidenceRef('DEMO-SYNTHETIC://hil-bench/SVP-2.4-TC09-run-42');
+      setEvidenceRef('DEMO-SYNTHETIC://hil-bench/SVP-2.4-TC09-rc2-run-42');
       setNotes(
-        '[Synthetic Demo Evidence] HIL safety boundary test passed across fault-injection cycles at 12.5 mL/hr upper clamp with zero over-infusion excursions.'
+        '[Synthetic Demo Evidence] RC2 HIL safety boundary test passed across fault-injection cycles at 12.5 mL/hr upper clamp with zero over-infusion excursions.'
       );
       setCloseJiraIssue(true);
     } else if (modal.type === 'capa') {
@@ -65,7 +70,13 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
     if (busy) return false;
     if (modal.type === 'drift') return rationale.trim().length >= 12 && Boolean(determination);
     if (modal.type === 'verify') {
-      return protocolId.trim().length > 0 && buildRef.trim().length > 0 && notes.trim().length >= 8;
+      return (
+        protocolId.trim().length > 0 &&
+        releaseVersion.trim().length > 0 &&
+        buildRef.trim().length > 0 &&
+        evidenceRef.trim().length >= 4 &&
+        notes.trim().length >= 8
+      );
     }
     if (modal.type === 'capa') return rationale.trim().length >= 12;
     if (modal.type === 'cert') return releaseVersion.trim().length > 0;
@@ -88,6 +99,7 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
         issueKey: modal.issueKey,
         protocolId: protocolId.trim(),
         outcome,
+        releaseVersion: releaseVersion.trim(),
         buildRef: buildRef.trim(),
         evidenceRef: evidenceRef.trim(),
         notes: notes.trim(),
@@ -128,7 +140,7 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
         </div>
 
         <div className="cg-modal-body">
-          {hasDemoSeed && modal.type !== 'cert' && (
+          {showDemoSampleBtn && (
             <div
               style={{
                 display: 'flex',
@@ -143,7 +155,7 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
                 color: '#0369a1'
               }}
             >
-              <span>Evaluating the synthetic CardioPulse v2.4 demo?</span>
+              <span>Synthetic demo item detected (isolated from real engineering releases):</span>
               <button
                 type="button"
                 className="cg-btn cg-btn-outline cg-btn-sm"
@@ -190,8 +202,9 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
                 Logs objective verification evidence onto Jira issue <strong className="cg-mono">{modal.issueKey}</strong>{' '}
-                and records it in ClinGate&apos;s Forge KVS Ledger. A newer <strong>FAILED</strong> or{' '}
-                <strong>CONDITIONAL</strong> record immediately supersedes any prior PASSED result.
+                bound to a controlled <strong>releaseVersion</strong> and traceable <strong>evidenceRef</strong>. Prior
+                release passes (e.g. RC1) never certify a new release candidate (RC2), and any newer{' '}
+                <strong>FAILED</strong> or <strong>CONDITIONAL</strong> record supersedes prior passes.
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div className="cg-field">
@@ -212,6 +225,15 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
                   </select>
                 </div>
               </div>
+              <div className="cg-field">
+                <label>Controlled Release Version * (must match audited release)</label>
+                <input
+                  className="cg-input cg-mono"
+                  value={releaseVersion}
+                  placeholder="e.g. CardioPulse-v2.4.0-RC2"
+                  onChange={(e) => setReleaseVersion(e.target.value)}
+                />
+              </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                 <div className="cg-field">
                   <label>Firmware Build / Commit SHA *</label>
@@ -223,7 +245,7 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
                   />
                 </div>
                 <div className="cg-field">
-                  <label>Evidence Reference (CI / Bench Log)</label>
+                  <label>Traceable Evidence Ref * (min 4 chars)</label>
                   <input
                     className="cg-input cg-mono"
                     value={evidenceRef}
@@ -257,8 +279,9 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
                 Records human-verified CAPA containment &amp; mitigation evidence (FDA QMSR / ISO 13485; legacy 21 CFR
-                820.100) on <strong className="cg-mono">{modal.issueKey}</strong> and transitions the CAPA to closed.
-                Reopening the ticket in Jira automatically re-triggers the gate block.
+                820.100) on <strong className="cg-mono">{modal.issueKey}</strong> and transitions the CAPA to Done. If
+                the Jira ticket remains open or is later reopened, release sign-off immediately re-blocks with zero grace
+                window.
               </div>
               <div className="cg-field">
                 <label>Verified CAPA Mitigation &amp; Containment Summary * (min 12 chars)</label>
@@ -275,9 +298,9 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
           {modal.type === 'cert' && (
             <>
               <div style={{ fontSize: 12.5, color: '#43576f' }}>
-                Archives a versioned, <strong>independently recomputable SHA-256 Release Readiness Snapshot</strong>{' '}
-                containing every requirement, Confluence hazard version, verification build/outcome, and CAPA status for
-                qualified QA/RA human sign-off.
+                Archives a schema v3.0 <strong>independently recomputable SHA-256 Release Readiness Snapshot</strong>{' '}
+                embedding every requirement, per-requirement hazard control link, Confluence version, verification
+                release/build/evidenceRef, and CAPA state for qualified QA/RA human sign-off.
               </div>
               {modal.expectedSnapshotHash && (
                 <div
@@ -310,7 +333,7 @@ export default function RemediationModal({ modal, busy, hasDemoSeed = false, onC
                   checked={publishToConfluence}
                   onChange={(e) => setPublishToConfluence(e.target.checked)}
                 />
-                Also publish formatted Human Release Review Traceability Snapshot to Confluence
+                Also publish formatted Human Release Review Traceability Snapshot to bound Confluence space
               </label>
             </>
           )}

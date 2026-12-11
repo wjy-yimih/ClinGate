@@ -64,26 +64,63 @@ export async function getProjectDetails(projectKey) {
 }
 
 /**
- * Cursor-paginated Jira issue search via POST /rest/api/3/search/jql.
- * Follows nextPageToken up to maxTotal and explicitly signals `truncated` when more issues exist.
+ * Fail-closed cursor-paginated Jira issue search via POST /rest/api/3/search/jql.
+ * Advances strictly by returned nextPageToken regardless of short pages.
+ * Whenever item cap, round budget, time budget, repeated cursor, or consecutive empty-page
+ * guard is hit while a continuation cursor still exists, explicitly marks truncated=true
+ * with a structured truncationReason so complianceEngine forces INCOMPLETE_SCAN.
  */
-export async function searchProjectIssues(projectKey, maxTotal = 500) {
+export async function searchProjectIssues(
+  projectKey,
+  maxTotal = 500,
+  {
+    pageSize = 100,
+    maxRounds = 60,
+    timeoutMs = 20000,
+    maxConsecutiveEmptyPages = 2,
+    requestJiraFn = null
+  } = {}
+) {
   const safeProjectKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
   if (!safeProjectKey) {
     throw new Error('Invalid Jira project key.');
   }
 
+  const doRequest = requestJiraFn || ((url, opts) => asUser().requestJira(url, opts));
   const allIssues = [];
+  const seenKeys = new Set();
+  const seenCursors = new Set();
+
   let nextPageToken = null;
   let truncated = false;
-  const pageSize = 100;
+  let truncationReason = null;
+  let rounds = 0;
+  let consecutiveEmpty = 0;
+  const startedAt = Date.now();
 
-  for (let page = 0; page < Math.ceil(maxTotal / pageSize) + 1; page++) {
+  while (true) {
     const remaining = maxTotal - allIssues.length;
     if (remaining <= 0) {
-      if (nextPageToken) truncated = true;
+      if (nextPageToken) {
+        truncated = true;
+        truncationReason = `Jira issue limit (${maxTotal}) reached while additional pages remained.`;
+      }
       break;
     }
+
+    if (rounds >= maxRounds) {
+      truncated = true;
+      truncationReason = `Jira pagination round budget (${maxRounds}) exhausted while additional pages remained.`;
+      break;
+    }
+
+    if (rounds > 0 && Date.now() - startedAt >= timeoutMs) {
+      truncated = true;
+      truncationReason = `Jira pagination time budget (${timeoutMs}ms) exhausted while additional pages remained.`;
+      break;
+    }
+
+    rounds += 1;
 
     const body = {
       jql: `project = "${safeProjectKey}" ORDER BY created DESC`,
@@ -105,7 +142,7 @@ export async function searchProjectIssues(projectKey, maxTotal = 500) {
       body.nextPageToken = nextPageToken;
     }
 
-    const res = await asUser().requestJira(route`/rest/api/3/search/jql`, {
+    const res = await doRequest(route`/rest/api/3/search/jql`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -124,14 +161,60 @@ export async function searchProjectIssues(projectKey, maxTotal = 500) {
 
     const data = await parseJsonSafe(res);
     const batch = Array.isArray(data?.issues) ? data.issues : [];
-    allIssues.push(...batch);
+    for (const issue of batch) {
+      const k = issue?.key || issue?.id;
+      if (k && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        allIssues.push(issue);
+      } else if (!k) {
+        allIssues.push(issue);
+      }
+    }
 
-    nextPageToken = data?.nextPageToken || null;
-    if (!nextPageToken || data?.isLast === true || batch.length === 0) {
+    const rawNext =
+      typeof data?.nextPageToken === 'string' && data.nextPageToken.trim()
+        ? data.nextPageToken.trim()
+        : null;
+    const isLast = data?.isLast === true || !rawNext;
+
+    if (isLast) {
       break;
     }
+
+    // Continuation cursor is still present — enforce every fail-closed pagination guard!
+    if (seenCursors.has(rawNext) || rawNext === nextPageToken) {
+      truncated = true;
+      truncationReason = `Duplicate Jira pagination cursor detected ("${rawNext.slice(0, 24)}"); scan cannot be proven complete.`;
+      break;
+    }
+    seenCursors.add(rawNext);
+
+    if (batch.length === 0) {
+      consecutiveEmpty += 1;
+      if (consecutiveEmpty >= maxConsecutiveEmptyPages) {
+        truncated = true;
+        truncationReason = `Jira returned ${consecutiveEmpty} empty page(s) while nextPageToken remained active.`;
+        break;
+      }
+    } else {
+      consecutiveEmpty = 0;
+    }
+
+    nextPageToken = rawNext;
+
     if (allIssues.length >= maxTotal) {
       truncated = true;
+      truncationReason = `Jira issue limit (${maxTotal}) reached while additional pages remained.`;
+      break;
+    }
+    if (rounds >= maxRounds) {
+      truncated = true;
+      truncationReason = `Jira pagination round budget (${maxRounds}) exhausted while additional pages remained.`;
+      break;
+    }
+    if (Date.now() - startedAt >= timeoutMs) {
+      truncated = true;
+      truncationReason = `Jira pagination time budget (${timeoutMs}ms) exhausted while additional pages remained.`;
       break;
     }
   }
@@ -139,6 +222,8 @@ export async function searchProjectIssues(projectKey, maxTotal = 500) {
   return {
     issues: allIssues,
     truncated,
+    truncationReason,
+    rounds,
     totalFetched: allIssues.length
   };
 }

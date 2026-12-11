@@ -5,14 +5,19 @@ import {
   detectSafetyClass,
   detectClinicalRole,
   computeAuditHash,
-  verifyCertificateIntegrity
+  verifyCertificateIntegrity,
+  extractEmbeddedHazardReviewsFromHtml
 } from '../src/engine/complianceEngine.js';
 import { stripHtml } from '../src/utils/textUtils.js';
+
+const REL_RC1 = 'CardioPulse-v2.4.0-RC1';
+const REL_RC2 = 'CardioPulse-v2.4.0-RC2';
 
 function makeIssue(
   key,
   summary,
   {
+    description = null,
     labels = [],
     statusCat = 'new',
     statusName = 'To Do',
@@ -26,7 +31,7 @@ function makeIssue(
     key,
     fields: {
       summary,
-      description: summary,
+      description: description ?? summary,
       labels,
       status: { name: statusName, statusCategory: { key: statusCat } },
       issuetype: { name: type },
@@ -79,16 +84,20 @@ test('1. detects IEC 62304 safety classes and never silently defaults unknown is
   assert.equal(detectClinicalRole(capa), 'CAPA');
 });
 
-test('2. blocks on Class-C drift, unverified req, and open CAPA, then clears once remediated with ACCEPTABLE decision', () => {
+test('2. blocks on Class-C drift, stale RC1 verification, and open CAPA, then clears once remediated & closed in Jira', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req101 = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm < 150ms HAZ-01', { labels: ['class-c'] });
   const req102 = makeIssue('MED-2', '[REQ-102] Bolus Rate Limiter 12.5 mL/hr HAZ-02', { labels: ['class-c'] });
   const ver201 = makeIssue('MED-3', '[VER-201] HIL Alarm Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
   const ver203 = makeIssue('MED-4', '[VER-203] Bolus Boundary Test MED-2', { labels: ['verification', 'class-c'], statusCat: 'new', statusName: 'To Do' });
-  const capa09 = makeIssue('MED-5', '[CAPA-09] Bradycardia Filter Edge Case', { labels: ['capa', 'class-c'], type: 'Bug', statusCat: 'new' });
+  const capa09Open = makeIssue('MED-5', '[CAPA-09] Bradycardia Filter Edge Case', { labels: ['capa', 'class-c'], type: 'Bug', statusCat: 'new', statusName: 'Open' });
+  const capa09Done = makeIssue('MED-5', '[CAPA-09] Bradycardia Filter Edge Case', { labels: ['capa', 'class-c'], type: 'Bug', statusCat: 'done', statusName: 'Done' });
 
   const demoState = {
     seededAt: '2026-12-10T10:00:00.000Z',
+    releaseVersion: REL_RC2,
+    issues: { req101: 'MED-1', req102: 'MED-2', ver201: 'MED-3', ver203: 'MED-4', capa09: 'MED-5' },
+    confluencePages: { hazardPageId: '9001', sopPageId: '9002' },
     issueToPageMap: { 'MED-1': ['9001'], 'MED-2': ['9001'] },
     reqToVerMap: { 'MED-1': ['MED-3'], 'MED-2': ['MED-4'] },
     seededDrifts: { 'MED-2::9001': { driftHours: 38, reason: 'Bolus upper bound increased after HAZ-02 baseline.' } }
@@ -96,11 +105,13 @@ test('2. blocks on Class-C drift, unverified req, and open CAPA, then clears onc
 
   const blockedAudit = evaluateClinicalCompliance({
     projectKey: 'MED',
-    jiraIssues: [req101, req102, ver201, ver203, capa09],
+    releaseVersion: REL_RC2,
+    jiraIssues: [req101, req102, ver201, ver203, capa09Open],
     confluencePages: [hazardPage, sopPage],
     teamworkGraph: LIVE_TWG,
     verificationLedger: {
-      'MED-3': [{ protocolId: 'SVP-TC01', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T09:00:00.000Z' }]
+      'MED-3': [{ protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@a1', evidenceRef: 'HIL-run-1', recordedAt: '2026-12-10T09:00:00.000Z' }],
+      'MED-4': [{ protocolId: 'SVP-TC09', outcome: 'PASSED', releaseVersion: REL_RC1, buildRef: 'rc1@00', evidenceRef: 'HIL-run-0', recordedAt: '2026-12-09T09:00:00.000Z' }]
     },
     demoState
   });
@@ -111,7 +122,8 @@ test('2. blocks on Class-C drift, unverified req, and open CAPA, then clears onc
 
   const clearedAudit = evaluateClinicalCompliance({
     projectKey: 'MED',
-    jiraIssues: [req101, req102, ver201, ver203, capa09],
+    releaseVersion: REL_RC2,
+    jiraIssues: [req101, req102, ver201, ver203, capa09Done],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
     demoState,
@@ -120,11 +132,11 @@ test('2. blocks on Class-C drift, unverified req, and open CAPA, then clears onc
       'MED-2::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-3': [{ protocolId: 'SVP-TC01', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T09:00:00.000Z' }],
-      'MED-4': [{ protocolId: 'SVP-TC09', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T11:05:00.000Z' }]
+      'MED-3': [{ protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@a1', evidenceRef: 'HIL-run-1', recordedAt: '2026-12-10T09:00:00.000Z' }],
+      'MED-4': [{ protocolId: 'SVP-TC09', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@b2', evidenceRef: 'HIL-run-2', recordedAt: '2026-12-10T11:05:00.000Z' }]
     },
     capaLedger: {
-      'MED-5': { mitigated: true, approvedAt: '2026-12-10T11:06:00.000Z' }
+      'MED-5': { mitigationRecorded: true, mitigated: true, closureState: 'CLOSED_IN_JIRA', approvedAt: '2026-12-10T11:06:00.000Z' }
     }
   });
 
@@ -134,10 +146,9 @@ test('2. blocks on Class-C drift, unverified req, and open CAPA, then clears onc
   assert.equal(clearedAudit.score, 100);
 });
 
-test('3. [P0 COUNTEREXAMPLE] newer RC2 FAILED supersedes older RC1 PASSED and overrides Jira Done status', () => {
+test('3. [R1 P0] newer RC2 FAILED supersedes older RC1 PASSED and overrides Jira Done status', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
-  // Jira VER ticket is still marked Done from RC1!
   const ver = makeIssue('MED-2', '[VER-201] HIL Alarm Test MED-1', {
     labels: ['verification', 'class-c'],
     statusCat: 'done',
@@ -146,6 +157,7 @@ test('3. [P0 COUNTEREXAMPLE] newer RC2 FAILED supersedes older RC1 PASSED and ov
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -154,10 +166,8 @@ test('3. [P0 COUNTEREXAMPLE] newer RC2 FAILED supersedes older RC1 PASSED and ov
     },
     verificationLedger: {
       'MED-2': [
-        // Older RC1 PASSED
-        { protocolId: 'SVP-2.4-TC01', outcome: 'PASSED', buildRef: 'v2.4.0-rc1', recordedAt: '2026-12-09T10:00:00.000Z' },
-        // Newer RC2 FAILED!
-        { protocolId: 'SVP-2.4-TC01', outcome: 'FAILED', buildRef: 'v2.4.0-rc2', recordedAt: '2026-12-10T12:00:00.000Z' }
+        { protocolId: 'SVP-2.4-TC01', outcome: 'PASSED', releaseVersion: REL_RC1, buildRef: 'v2.4.0-rc1', evidenceRef: 'HIL-01', recordedAt: '2026-12-09T10:00:00.000Z' },
+        { protocolId: 'SVP-2.4-TC01', outcome: 'FAILED', releaseVersion: REL_RC2, buildRef: 'v2.4.0-rc2', evidenceRef: 'HIL-02', recordedAt: '2026-12-10T12:00:00.000Z' }
       ]
     }
   });
@@ -168,7 +178,7 @@ test('3. [P0 COUNTEREXAMPLE] newer RC2 FAILED supersedes older RC1 PASSED and ov
   assert.ok(audit.blockers.some((b) => b.code === 'UNVERIFIED_REQUIREMENT' && /FAILED/i.test(b.detail)));
 });
 
-test('4. [P0 COUNTEREXAMPLE] requirement with 2 linked VER protocols where only 1 passed MUST stay BLOCKED', () => {
+test('4. [R1 P0] requirement with 2 linked VER protocols where only 1 passed MUST stay BLOCKED', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
   const verA = makeIssue('MED-2', '[VER-201] HIL Latency MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
@@ -176,6 +186,7 @@ test('4. [P0 COUNTEREXAMPLE] requirement with 2 linked VER protocols where only 
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, verA, verB],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -183,7 +194,7 @@ test('4. [P0 COUNTEREXAMPLE] requirement with 2 linked VER protocols where only 
       'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-A', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-A', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     }
   });
 
@@ -192,7 +203,7 @@ test('4. [P0 COUNTEREXAMPLE] requirement with 2 linked VER protocols where only 
   assert.equal(audit.canCertify, false);
 });
 
-test('5. [P0 COUNTEREXAMPLE] bare Jira Done ticket with ZERO objective verification records MUST NOT pass', () => {
+test('5. [R1 P0] bare Jira Done ticket with ZERO objective verification records MUST NOT pass', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
   const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', {
@@ -203,6 +214,7 @@ test('5. [P0 COUNTEREXAMPLE] bare Jira Done ticket with ZERO objective verificat
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -217,21 +229,22 @@ test('5. [P0 COUNTEREXAMPLE] bare Jira Done ticket with ZERO objective verificat
   assert.equal(audit.canCertify, false);
 });
 
-test('6. [P0 COUNTEREXAMPLE] reopened CAPA in Jira overrides stale KVS closure and blocks release', () => {
+test('6. [R1 & R2 P0] reopened CAPA in Jira blocks IMMEDIATELY even 2 minutes after approval (zero 5-min window)', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
   const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
-  // CAPA was approved at 11:00, then reopened in Jira at 14:00 (statusCategory != done)
+  // Reopened only 2 minutes after 11:00 approval!
   const capa = makeIssue('MED-5', '[CAPA-09] Reopened Safety Alert', {
     labels: ['capa', 'class-c'],
     type: 'Bug',
-    statusCat: 'indeterminate',
-    statusName: 'In Progress',
-    updated: '2026-12-10T14:00:00.000Z'
+    statusCat: 'new',
+    statusName: 'Open',
+    updated: '2026-12-10T11:02:00.000Z'
   });
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver, capa],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -239,26 +252,28 @@ test('6. [P0 COUNTEREXAMPLE] reopened CAPA in Jira overrides stale KVS closure a
       'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     },
     capaLedger: {
-      'MED-5': { mitigated: true, approvedAt: '2026-12-10T11:00:00.000Z' }
+      'MED-5': { mitigationRecorded: true, mitigated: true, closureState: 'CLOSED_IN_JIRA', approvedAt: '2026-12-10T11:00:00.000Z' }
     }
   });
 
   assert.equal(audit.capas[0].mitigated, false);
   assert.equal(audit.capas[0].reopenedAfterApproval, true);
+  assert.equal(audit.capas[0].capaState, 'REOPENED_CONFLICT');
   assert.equal(audit.verdict, 'BLOCKED');
   assert.equal(audit.canCertify, false);
 });
 
-test('7. [P0 COUNTEREXAMPLE] ISO 14971 review with MITIGATION_REQUIRED or NEEDS_REVIEW does NOT clear drift', () => {
+test('7. [R1 P0] ISO 14971 review with MITIGATION_REQUIRED or NEEDS_REVIEW does NOT clear drift', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Bolus Limiter HAZ-02', { labels: ['class-c'] });
   const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -266,7 +281,7 @@ test('7. [P0 COUNTEREXAMPLE] ISO 14971 review with MITIGATION_REQUIRED or NEEDS_
       'MED-1::9001': { status: 'OPEN_REVIEW', determination: 'MITIGATION_REQUIRED', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     }
   });
 
@@ -275,21 +290,21 @@ test('7. [P0 COUNTEREXAMPLE] ISO 14971 review with MITIGATION_REQUIRED or NEEDS_
   assert.equal(audit.canCertify, false);
 });
 
-test('8. [P0 COUNTEREXAMPLE] changing Confluence doc v1->v2 or buildRef ALWAYS alters snapshotFingerprint & verifyCertificateIntegrity catches tampering', () => {
+test('8. [R1 P0] changing Confluence doc v1->v2 or buildRef ALWAYS alters snapshotFingerprint & verifyCertificateIntegrity catches tampering', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
   const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
 
   const baseArgs = {
     projectKey: 'MED',
-    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver],
     teamworkGraph: LIVE_TWG,
     hazardBaselines: {
       'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', buildRef: 'build-A', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'build-A', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     }
   };
 
@@ -305,10 +320,9 @@ test('8. [P0 COUNTEREXAMPLE] changing Confluence doc v1->v2 or buildRef ALWAYS a
     ...baseArgs,
     confluencePages: [{ ...hazardPage, version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', buildRef: 'build-B', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'build-B', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     }
   });
-  // Input array order reversed must produce the EXACT same hash
   const auditReordered = evaluateClinicalCompliance({
     ...baseArgs,
     jiraIssues: [ver, req],
@@ -319,11 +333,10 @@ test('8. [P0 COUNTEREXAMPLE] changing Confluence doc v1->v2 or buildRef ALWAYS a
   assert.notEqual(auditV1.snapshotFingerprint, auditBuildB.snapshotFingerprint);
   assert.equal(auditV1.snapshotFingerprint, auditReordered.snapshotFingerprint);
 
-  // Build signed certificate and verify independent recomputation + tamper detection
   const signedPayload = {
-    schemaVersion: '2.0',
+    schemaVersion: '3.0',
     projectKey: 'MED',
-    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    releaseVersion: REL_RC2,
     snapshotFingerprint: auditV2.snapshotFingerprint,
     issuedAt: '2026-12-10T12:00:00.000Z'
   };
@@ -334,21 +347,25 @@ test('8. [P0 COUNTEREXAMPLE] changing Confluence doc v1->v2 or buildRef ALWAYS a
     evidenceSnapshot: auditV2.evidenceSnapshot
   };
 
-  assert.equal(verifyCertificateIntegrity(cert).valid, true);
+  const okCheck = verifyCertificateIntegrity(cert);
+  assert.equal(okCheck.valid, true);
+  assert.equal(okCheck.verificationStatus, 'VERIFIED');
 
-  // Tamper nested doc version inside stored evidenceSnapshot -> MUST fail verification!
   const tampered = structuredClone(cert);
   tampered.evidenceSnapshot.docs[0].versionNumber = 99;
-  assert.equal(verifyCertificateIntegrity(tampered).valid, false);
+  const tamperedCheck = verifyCertificateIntegrity(tampered);
+  assert.equal(tamperedCheck.valid, false);
+  assert.equal(tamperedCheck.verificationStatus, 'TAMPERED_OR_MISMATCH');
 });
 
-test('9. [P0 COUNTEREXAMPLE] truncated or errored scan forces INCOMPLETE_SCAN and hard-blocks canCertify', () => {
+test('9. [R1 P0] truncated or errored scan forces INCOMPLETE_SCAN and hard-blocks canCertify', () => {
   const [hazardPage, sopPage] = makeBaseDocs();
   const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
   const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req, ver],
     confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
     teamworkGraph: LIVE_TWG,
@@ -356,7 +373,7 @@ test('9. [P0 COUNTEREXAMPLE] truncated or errored scan forces INCOMPLETE_SCAN an
       'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
     },
     verificationLedger: {
-      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T11:30:00.000Z' }]
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
     },
     scanCoverage: {
       complete: false,
@@ -373,7 +390,7 @@ test('9. [P0 COUNTEREXAMPLE] truncated or errored scan forces INCOMPLETE_SCAN an
   assert.ok(audit.blockers.some((b) => b.code === 'INCOMPLETE_SCAN'));
 });
 
-test('10. [P1 COUNTEREXAMPLE] Class-B warnings set CONDITIONAL_REVIEW and canCertify MUST be false', () => {
+test('10. [R1 P1] Class-B warnings set CONDITIONAL_REVIEW and canCertify MUST be false', () => {
   const hazardPage = {
     id: '8801',
     title: 'ISO 14971 Hazard Analysis (HAZ-10)',
@@ -392,6 +409,7 @@ test('10. [P1 COUNTEREXAMPLE] Class-B warnings set CONDITIONAL_REVIEW and canCer
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [reqB],
     confluencePages: [hazardPage, sopPage],
     teamworkGraph: {
@@ -432,7 +450,7 @@ test('11. clinical scope excludes unrelated non-clinical Jira issues by default'
   assert.equal(auditAll.counts.totalRequirements, 1);
 });
 
-test('12. links Confluence hazard pages via body HAZ-XX codes and excludes generated release snapshots', () => {
+test('12. links Confluence hazard pages via exact HAZ-XX codes and excludes generated release snapshots', () => {
   const customHazardDoc = {
     id: '7771',
     title: 'CardioPulse ISO 14971 Risk Matrix',
@@ -448,16 +466,17 @@ test('12. links Confluence hazard pages via body HAZ-XX codes and excludes gener
     _links: { webui: '/spaces/MED/pages/7772' }
   };
   const req = makeIssue('MED-42', '[REQ-401] Dual-Channel Pump Stall Guardrail', {
+    description: 'Mitigates HAZ-42 stall hazard.',
     labels: ['class-c', 'iec-62304']
   });
-  req.fields.description = 'Mitigates HAZ-42 stall hazard.';
 
   const audit = evaluateClinicalCompliance({
     projectKey: 'MED',
+    releaseVersion: REL_RC2,
     jiraIssues: [req],
     confluencePages: [customHazardDoc, generatedSnapshotDoc],
     verificationLedger: {
-      'MED-42': [{ protocolId: 'SVP-42', outcome: 'PASSED', buildRef: 'rc2', recordedAt: '2026-12-10T12:30:00.000Z' }]
+      'MED-42': [{ protocolId: 'SVP-42', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'HIL-42', recordedAt: '2026-12-10T12:30:00.000Z' }]
     }
   });
 
@@ -470,4 +489,315 @@ test('12. links Confluence hazard pages via body HAZ-XX codes and excludes gener
 test('13. stripHtml decodes named, decimal, and hex HTML entities cleanly', () => {
   const raw = '<p>CardioPulse&trade; &mdash; IEC 62304 &sect;5.7 &#8212; &#x2122; &amp; ISO 14971</p>';
   assert.equal(stripHtml(raw), 'CardioPulse™ — IEC 62304 §5.7 — ™ & ISO 14971');
+});
+
+/* ================= ROUND 2 ADVERSARIAL COUNTEREXAMPLES ================= */
+
+test('14. [R2 P0-1a] RC1 PASSED alone MUST block RC2 release until RC2 PASSED with evidenceRef is logged', () => {
+  const [hazardPage, sopPage] = makeBaseDocs();
+  const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
+  const ver = makeIssue('MED-2', '[VER-201] HIL Alarm Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+
+  const rc2WithoutRc2Evidence = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
+    teamworkGraph: LIVE_TWG,
+    hazardBaselines: {
+      'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
+    },
+    verificationLedger: {
+      'MED-2': [
+        { protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC1, buildRef: 'fw-rc1@111', evidenceRef: 'HIL-RC1-01', recordedAt: '2026-12-09T10:00:00.000Z' }
+      ]
+    }
+  });
+
+  assert.equal(rc2WithoutRc2Evidence.verifications[0].verified, false);
+  assert.equal(rc2WithoutRc2Evidence.verifications[0].latestOutcome, 'STALE_RELEASE');
+  assert.equal(rc2WithoutRc2Evidence.verdict, 'BLOCKED');
+  assert.equal(rc2WithoutRc2Evidence.canCertify, false);
+
+  // Add valid RC2 evidence -> unlocks cleanly!
+  const rc2WithRc2Evidence = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
+    teamworkGraph: LIVE_TWG,
+    hazardBaselines: {
+      'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
+    },
+    verificationLedger: {
+      'MED-2': [
+        { protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC1, buildRef: 'fw-rc1@111', evidenceRef: 'HIL-RC1-01', recordedAt: '2026-12-09T10:00:00.000Z' },
+        { protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'fw-rc2@222', evidenceRef: 'HIL-RC2-02', recordedAt: '2026-12-10T11:30:00.000Z' }
+      ]
+    }
+  });
+
+  assert.equal(rc2WithRc2Evidence.verifications[0].verified, true);
+  assert.equal(rc2WithRc2Evidence.verdict, 'CLEARED_TO_SHIP');
+  assert.equal(rc2WithRc2Evidence.canCertify, true);
+});
+
+test('15. [R2 P0-1b] unbound legacy record (no releaseVersion) OR missing evidenceRef MUST block release', () => {
+  const [hazardPage, sopPage] = makeBaseDocs();
+  const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
+  const ver = makeIssue('MED-2', '[VER-201] HIL Alarm Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+
+  const unboundAudit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
+    teamworkGraph: LIVE_TWG,
+    hazardBaselines: {
+      'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
+    },
+    verificationLedger: {
+      'MED-2': [
+        { protocolId: 'SVP-TC01', outcome: 'PASSED', buildRef: 'fw-rc2@222', evidenceRef: 'HIL-01', recordedAt: '2026-12-10T11:30:00.000Z' }
+      ]
+    }
+  });
+  assert.equal(unboundAudit.verifications[0].latestOutcome, 'UNBOUND_RELEASE');
+  assert.equal(unboundAudit.canCertify, false);
+
+  const missingRefAudit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
+    teamworkGraph: LIVE_TWG,
+    hazardBaselines: {
+      'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
+    },
+    verificationLedger: {
+      'MED-2': [
+        { protocolId: 'SVP-TC01', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'fw-rc2@222', evidenceRef: '', recordedAt: '2026-12-10T11:30:00.000Z' }
+      ]
+    }
+  });
+  assert.equal(missingRefAudit.verifications[0].latestOutcome, 'MISSING_EVIDENCE_REF');
+  assert.equal(missingRefAudit.canCertify, false);
+});
+
+test('16. [R2 P0-2] exact Jira key & HAZ code matching: QA-20 referencing QA-10 MUST NOT verify QA-1 or QA-101', () => {
+  const haz1 = {
+    id: '71',
+    title: 'ISO 14971 Hazard Analysis HAZ-1',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>HAZ-1 control</p>' } }
+  };
+  const haz10 = {
+    id: '72',
+    title: 'ISO 14971 Hazard Analysis HAZ-10',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>HAZ-10 control</p>' } }
+  };
+  const qa1 = makeIssue('QA-1', '[REQ-1] Infusion Sensor HAZ-1', { labels: ['class-c', 'iec-62304'] });
+  const qa10 = makeIssue('QA-10', '[REQ-10] Bolus Clamp HAZ-10', { labels: ['class-c', 'iec-62304'] });
+  const qa101 = makeIssue('QA-101', '[REQ-101] Alarm Audio HAZ-10', { labels: ['class-c', 'iec-62304'] });
+  // Only references QA-10!
+  const qa20 = makeIssue('QA-20', '[VER-20] HIL Test for QA-10', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+
+  const audit = evaluateClinicalCompliance({
+    projectKey: 'QA',
+    releaseVersion: REL_RC2,
+    jiraIssues: [qa1, qa10, qa101, qa20],
+    confluencePages: [haz1, haz10],
+    teamworkGraph: LIVE_TWG,
+    verificationLedger: {
+      'QA-20': [{ protocolId: 'SVP-10', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@1', evidenceRef: 'HIL-10', recordedAt: '2026-12-10T11:30:00.000Z' }]
+    }
+  });
+
+  const eval1 = audit.requirements.find((r) => r.key === 'QA-1');
+  const eval10 = audit.requirements.find((r) => r.key === 'QA-10');
+  const eval101 = audit.requirements.find((r) => r.key === 'QA-101');
+
+  assert.equal(eval1.isVerified, false);
+  assert.deepEqual(eval1.linkedVerIssues.map((v) => v.key), []);
+  assert.deepEqual(eval1.hazardDocs.map((d) => d.id), ['71']); // HAZ-1 must NOT match HAZ-10!
+
+  assert.equal(eval10.isVerified, true);
+  assert.deepEqual(eval10.linkedVerIssues.map((v) => v.key), ['QA-20']);
+  assert.deepEqual(eval10.hazardDocs.map((d) => d.id), ['72']);
+
+  assert.equal(eval101.isVerified, false);
+  assert.deepEqual(eval101.linkedVerIssues.map((v) => v.key), []);
+  assert.equal(audit.canCertify, false);
+});
+
+test('17. [R2 P0-4b] CAPA mitigation recorded without Jira closure stays blocked (MITIGATION_PENDING_CLOSURE)', () => {
+  const [hazardPage, sopPage] = makeBaseDocs();
+  const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
+  const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+  const capa = makeIssue('MED-5', '[CAPA-09] Open CAPA', { labels: ['capa', 'class-c'], type: 'Bug', statusCat: 'new', statusName: 'Open' });
+
+  const audit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver, capa],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' } }, sopPage],
+    teamworkGraph: LIVE_TWG,
+    hazardBaselines: {
+      'MED-1::9001': { status: 'SYNCHRONIZED', determination: 'ACCEPTABLE', reviewedAt: '2026-12-10T11:00:00.000Z' }
+    },
+    verificationLedger: {
+      'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2', evidenceRef: 'CI-101', recordedAt: '2026-12-10T11:30:00.000Z' }]
+    },
+    capaLedger: {
+      'MED-5': {
+        mitigationRecorded: true,
+        mitigated: false,
+        closureState: 'MITIGATION_RECORDED_PENDING_JIRA_CLOSE',
+        approvedAt: '2026-12-10T11:00:00.000Z'
+      }
+    }
+  });
+
+  assert.equal(audit.capas[0].mitigated, false);
+  assert.equal(audit.capas[0].capaState, 'MITIGATION_PENDING_CLOSURE');
+  assert.equal(audit.canCertify, false);
+});
+
+test('18. [R2 P0-5] verifyCertificateIntegrity rejects missing evidenceSnapshot & marks legacy v1.0 unverifiable', () => {
+  const signedPayloadV3 = {
+    schemaVersion: '3.0',
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    snapshotFingerprint: 'abc123def456',
+    issuedAt: '2026-12-10T12:00:00.000Z'
+  };
+  const missingEvidenceCert = {
+    ...signedPayloadV3,
+    sha256: computeAuditHash(signedPayloadV3),
+    signedPayload: signedPayloadV3
+    // evidenceSnapshot intentionally removed!
+  };
+
+  const missingRes = verifyCertificateIntegrity(missingEvidenceCert);
+  assert.equal(missingRes.valid, false);
+  assert.equal(missingRes.snapshotHashMatches, false);
+  assert.equal(missingRes.hasEvidenceSnapshot, false);
+  assert.equal(missingRes.recomputedSnapshotFingerprint, null);
+  assert.equal(missingRes.verificationStatus, 'UNVERIFIABLE_MISSING_EVIDENCE');
+
+  const legacyCert = {
+    schemaVersion: '1.0',
+    projectKey: 'MED',
+    sha256: 'deadbeef',
+    issuedAt: '2026-11-01T00:00:00.000Z'
+  };
+  const legacyRes = verifyCertificateIntegrity(legacyCert);
+  assert.equal(legacyRes.valid, false);
+  assert.equal(legacyRes.isLegacyFormat, true);
+  assert.equal(legacyRes.verificationStatus, 'LEGACY_UNVERIFIABLE');
+});
+
+test('19. [R2 P0-6] switching a requirement hazard link from Page 71 -> Page 72 MUST change snapshotFingerprint (order-invariant)', () => {
+  const doc71 = {
+    id: '71',
+    title: 'ISO 14971 Hazard Analysis A',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>Hazard control set A</p>' } }
+  };
+  const doc72 = {
+    id: '72',
+    title: 'ISO 14971 Hazard Analysis B',
+    version: { number: 1, createdAt: '2026-12-10T11:00:00.000Z' },
+    body: { storage: { value: '<p>Hazard control set B</p>' } }
+  };
+  const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm', { labels: ['class-c', 'iec-62304'] });
+  const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+  const verLedger = {
+    'MED-2': [{ protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@1', evidenceRef: 'HIL-01', recordedAt: '2026-12-10T11:30:00.000Z' }]
+  };
+
+  const auditPage71 = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    remoteLinksByIssue: { 'MED-1': [{ object: { url: 'https://example.atlassian.net/wiki/pages/71' } }] },
+    confluencePages: [doc71, doc72],
+    teamworkGraph: LIVE_TWG,
+    verificationLedger: verLedger
+  });
+
+  const auditPage72 = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    remoteLinksByIssue: { 'MED-1': [{ object: { url: 'https://example.atlassian.net/wiki/pages/72' } }] },
+    confluencePages: [doc71, doc72],
+    teamworkGraph: LIVE_TWG,
+    verificationLedger: verLedger
+  });
+
+  const auditPage71Reordered = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [ver, req],
+    remoteLinksByIssue: { 'MED-1': [{ object: { url: 'https://example.atlassian.net/wiki/pages/71' } }] },
+    confluencePages: [doc72, doc71],
+    teamworkGraph: LIVE_TWG,
+    verificationLedger: verLedger
+  });
+
+  assert.notEqual(auditPage71.snapshotFingerprint, auditPage72.snapshotFingerprint);
+  assert.equal(auditPage71.snapshotFingerprint, auditPage71Reordered.snapshotFingerprint);
+  assert.equal(auditPage71.evidenceSnapshot.requirements[0].hazardTraces[0].hazardPageId, '71');
+  assert.equal(auditPage72.evidenceSnapshot.requirements[0].hazardTraces[0].hazardPageId, '72');
+});
+
+test('20. [R2 P1-1 & P1-3] synthetic evidence rejected on real items, zero Graph floor when unavailable, and Confluence HTML review reconciliation works cross-context', () => {
+  const [hazardPage, sopPage] = makeBaseDocs();
+  const reviewedHtml = `
+    <p>HAZ-01</p>
+    <hr />
+    <h3>ClinGate ISO 14971 Design Change Impact Review (MED-1)</h3>
+    <table>
+      <tbody>
+        <tr><th>Triggering Requirement</th><td>MED-1</td></tr>
+        <tr><th>Baseline Page Version Reviewed</th><td>v1</td></tr>
+        <tr><th>Review Timestamp (UTC)</th><td>2026-12-10T11:00:00.000Z</td></tr>
+        <tr><th>Human Reviewer</th><td>Dr. Lin</td></tr>
+        <tr><th>Reviewer Residual Risk Determination</th><td><strong>ACCEPTABLE — Human Reviewer Confirmed Controls Effective</strong></td></tr>
+        <tr><th>Engineering Rationale</th><td>Verified acceptable in Confluence Radar.</td></tr>
+      </tbody>
+    </table>
+  `;
+  const parsedReviews = extractEmbeddedHazardReviewsFromHtml(reviewedHtml, '9001');
+  assert.equal(parsedReviews['MED-1::9001'].determination, 'ACCEPTABLE');
+
+  const req = makeIssue('MED-1', '[REQ-101] Arrhythmia Alarm HAZ-01', { labels: ['class-c'] });
+  const ver = makeIssue('MED-2', '[VER-201] HIL Test MED-1', { labels: ['verification', 'class-c'], statusCat: 'done', statusName: 'Done' });
+
+  // No demoState -> MED-2 is a REAL non-demo item -> synthetic demo evidence MUST be rejected!
+  const syntheticRejectedAudit = evaluateClinicalCompliance({
+    projectKey: 'MED',
+    releaseVersion: REL_RC2,
+    jiraIssues: [req, ver],
+    confluencePages: [{ ...hazardPage, version: { number: 2, createdAt: '2026-12-10T11:00:00.000Z' }, body: { storage: { value: reviewedHtml } } }, sopPage],
+    teamworkGraph: { connected: false, summary: { queriesExecuted: 2, queriesSucceeded: 0, forbiddenCount: 2, totalGraphSignals: 0 } },
+    verificationLedger: {
+      'MED-2': [
+        { protocolId: 'SVP-1', outcome: 'PASSED', releaseVersion: REL_RC2, buildRef: 'rc2@1', evidenceRef: 'DEMO-SYNTHETIC://run-1', recordedAt: '2026-12-10T11:30:00.000Z', syntheticDemo: true }
+      ]
+    }
+  });
+
+  // Drift cleared purely via embedded Confluence HTML table (even with empty KVS hazardBaselines!)
+  assert.equal(syntheticRejectedAudit.requirements[0].driftedDocs.length, 0);
+  // Synthetic evidence blocked on real item
+  assert.equal(syntheticRejectedAudit.verifications[0].verified, false);
+  assert.equal(syntheticRejectedAudit.verifications[0].latestOutcome, 'SYNTHETIC_REJECTED');
+  assert.equal(syntheticRejectedAudit.canCertify, false);
+  // Honest Graph scoring: 0/6 when Graph is 403/unavailable (only SOP 4/4!)
+  assert.equal(syntheticRejectedAudit.teamworkGraphMetrics.graphOwnershipPoints, 0);
+  assert.equal(syntheticRejectedAudit.teamworkGraphMetrics.sopGovernancePoints, 4);
+  assert.equal(syntheticRejectedAudit.teamworkGraphMetrics.connectivity, 'FORBIDDEN');
 });

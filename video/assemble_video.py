@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 import subprocess
 from pathlib import Path
 
@@ -8,6 +9,16 @@ VIDEO_DIR = Path(__file__).parent
 NARR_DIR = VIDEO_DIR / "narration"
 COVER_IMG = ROOT / "docs" / "clingate-cover.jpg"
 OUTPUT_MP4 = VIDEO_DIR / "ClinGate_Codegeist2026_Demo.mp4"
+
+# Only intro/outro scenes may use the static cover banner.
+# All live product, MCP, Rovo, remediation, and SHA-256 proof scenes MUST have real recorded video clips!
+REQUIRED_LIVE_SCENES = {
+    "02_seed_and_topology",
+    "03_multi_product_and_mcp",
+    "04_teamwork_graph_and_rovo",
+    "05_fail_closed_and_remediate",
+    "06_sha256_verify",
+}
 
 
 def run(cmd):
@@ -34,7 +45,6 @@ def probe_duration(path: Path) -> float:
 
 def build_combined_audio(timeline):
     """Concatenate all scene MP3 files with 0.6s silence padding between scenes."""
-    combined_mp3 = NARR_DIR / "narration_full.mp3"
     silence = NARR_DIR / "silence_06s.mp3"
     run(
         [
@@ -61,6 +71,7 @@ def build_combined_audio(timeline):
             lines.append(f"file '{silence.resolve().as_posix()}'")
     concat_list.write_text("\n".join(lines), encoding="utf-8")
 
+    out_m4a = NARR_DIR / "narration_full.m4a"
     run(
         [
             "ffmpeg",
@@ -75,10 +86,10 @@ def build_combined_audio(timeline):
             "aac",
             "-b:a",
             "192k",
-            str(NARR_DIR / "narration_full.m4a"),
+            str(out_m4a),
         ]
     )
-    return NARR_DIR / "narration_full.m4a"
+    return out_m4a
 
 
 def render_image_segment(img_path: Path, duration: float, out_path: Path):
@@ -109,7 +120,6 @@ def render_image_segment(img_path: Path, duration: float, out_path: Path):
 def normalize_video_segment(src_mp4: Path, target_duration: float, out_path: Path):
     src_dur = probe_duration(src_mp4)
     speed_factor = target_duration / max(0.5, src_dur)
-    # Clamp gentle speed adjustment; if recording is shorter, hold last frame nicely
     if speed_factor > 1.35:
         pad_tail = target_duration - src_dur
         vf = (
@@ -147,12 +157,43 @@ def normalize_video_segment(src_mp4: Path, target_duration: float, out_path: Pat
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Assemble ClinGate Codegeist 2026 Demo Video")
-    parser.add_argument("--raw", type=str, help="Single continuous 1080p screen recording MP4")
+    parser = argparse.ArgumentParser(description="Assemble ClinGate Codegeist 2026 Demo Video (fail-closed on missing live evidence clips)")
+    parser.add_argument("--raw", type=str, help="Single continuous 1080p screen recording MP4 (>= 30s)")
     parser.add_argument("--burn-subtitles", action="store_true", default=True)
     args = parser.parse_args()
 
     timeline = json.loads((NARR_DIR / "timeline.json").read_text(encoding="utf-8"))
+
+    # Fail-closed validation BEFORE rendering any FFmpeg segments
+    if args.raw:
+        raw_path = Path(args.raw).resolve()
+        if not raw_path.exists():
+            print(f"ERROR: Raw demo recording not found: {raw_path}", file=sys.stderr)
+            sys.exit(1)
+        raw_dur = probe_duration(raw_path)
+        if raw_dur < 30.0:
+            print(
+                f"ERROR: Raw demo recording ({raw_dur:.1f}s) is too short (< 30s). Refusing to assemble a placeholder demo.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        clips_dir = VIDEO_DIR / "clips"
+        missing_required = []
+        for item in timeline:
+            if item["id"] in REQUIRED_LIVE_SCENES:
+                clip_candidate = clips_dir / f"{item['id']}.mp4"
+                if not clip_candidate.exists():
+                    missing_required.append(str(clip_candidate))
+        if missing_required:
+            print(
+                "ERROR: Missing required live evidence video clip(s) (product, MCP, Rovo, remediation, SHA-256). "
+                "Refusing to substitute static cover images for live scenes:\n  - "
+                + "\n  - ".join(missing_required),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
     audio_m4a = build_combined_audio(timeline)
     total_dur = probe_duration(audio_m4a)
 
@@ -183,6 +224,7 @@ def main():
             if clip_candidate.exists():
                 normalize_video_segment(clip_candidate, seg_dur, seg_out)
             else:
+                # Guaranteed to be non-live intro/outro only due to fail-closed preflight above
                 render_image_segment(COVER_IMG, seg_dur, seg_out)
             segments.append(seg_out)
 

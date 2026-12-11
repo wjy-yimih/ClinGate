@@ -232,7 +232,7 @@ export default function ConfluenceRadarView({ contentId }) {
         </div>
       )}
 
-      <RemediationModal modal={modal} busy={busy} hasDemoSeed={false} onClose={() => setModal(null)} onSubmit={handleRemediation} />
+      <RemediationModal modal={modal} busy={busy} isSyntheticDemoTarget={false} onClose={() => setModal(null)} onSubmit={handleRemediation} />
     </div>
   );
 }

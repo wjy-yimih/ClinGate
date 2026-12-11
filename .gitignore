@@ -5,5 +5,4 @@ node_modules/
 video/build_tmp/
 video/clips/
 video/*.mp4
-video/narration/*.mp3
-video/narration/*.m4a
+video/narration/

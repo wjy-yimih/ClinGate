@@ -20,6 +20,8 @@ import { fetchTeamworkGraphContext } from './teamworkGraph.js';
 import {
   getUserActiveProjectMeta,
   setUserActiveProjectMeta,
+  getProjectConfig,
+  setProjectConfig,
   getDemoState,
   getVerificationLedger,
   saveVerificationRecord,
@@ -33,14 +35,33 @@ import {
 import {
   evaluateClinicalCompliance,
   computeAuditHash,
+  computeRequirementRevisionHash,
   verifyCertificateIntegrity,
   isClinicalDesignIssue,
+  extractExplicitConfluencePageIds,
+  EVIDENCE_SCHEMA_VERSION,
   ALLOWED_OUTCOMES,
   ALLOWED_DETERMINATIONS
 } from '../engine/complianceEngine.js';
+import { extractTextFromAdf } from '../utils/textUtils.js';
 import { seedCardioPulseDemo } from './demoSeeder.js';
 
 const MAX_REMOTE_LINK_ISSUES = 100;
+
+function looksLikeSyntheticText(val) {
+  const s = String(val || '').trim();
+  return /^DEMO-SYNTHETIC:\/\//i.test(s) || /^\[Synthetic Demo/i.test(s);
+}
+
+function isIssueInActiveDemoBatch(demoState, issueKey) {
+  if (!demoState?.issues || !issueKey) return false;
+  return Object.values(demoState.issues).includes(issueKey);
+}
+
+function isPageInActiveDemoBatch(demoState, pageId) {
+  if (!demoState?.confluencePages || !pageId) return false;
+  return Object.values(demoState.confluencePages).map(String).includes(String(pageId));
+}
 
 async function resolveProjectContext({
   requestedProjectKey,
@@ -78,8 +99,9 @@ async function resolveProjectContext({
 }
 
 /**
- * Pure read-only project-level IEC 62304 & ISO 14971 compliance audit with cursor pagination,
- * explicit scanCoverage tracking, and ZERO mutation of shared KVS state.
+ * Pure read-only project-level IEC 62304 & ISO 14971 compliance audit with fail-closed
+ * cursor pagination, explicit non-PHI Confluence engineering space scoping (never enumerating
+ * arbitrary site-wide Confluence spaces when unconfigured), and ZERO mutation of shared KVS state.
  */
 export async function runProjectAudit({
   projectKey,
@@ -87,7 +109,8 @@ export async function runProjectAudit({
   siteUrl = '',
   scopeMode = 'clinical',
   releaseVersion = null,
-  requireExplicitProject = false
+  requireExplicitProject = false,
+  ensurePageIds = []
 }) {
   const user = await getCurrentUser();
   const resolved = await resolveProjectContext({
@@ -108,6 +131,7 @@ export async function runProjectAudit({
   const [
     projectDetails,
     jiraSearchResult,
+    projectConfig,
     demoState,
     verificationLedger,
     hazardBaselines,
@@ -117,8 +141,9 @@ export async function runProjectAudit({
     getProjectDetails(resolvedKey),
     searchProjectIssues(resolvedKey, 500).catch((err) => {
       scanErrors.push(`Jira scan error: ${err.message}`);
-      return { issues: [], truncated: true, totalFetched: 0 };
+      return { issues: [], truncated: true, truncationReason: err.message, totalFetched: 0 };
     }),
+    getProjectConfig(resolvedKey),
     getDemoState(resolvedKey),
     getVerificationLedger(resolvedKey),
     getHazardBaselines(resolvedKey),
@@ -126,37 +151,12 @@ export async function runProjectAudit({
     getReleaseCertificates(resolvedKey)
   ]);
 
+  if (jiraSearchResult.truncationReason) {
+    scanErrors.push(jiraSearchResult.truncationReason);
+  }
+
   const jiraIssues = jiraSearchResult.issues || [];
   const effectiveSiteUrl = siteUrl || userMeta?.siteUrl || '';
-
-  // Cursor-paginated Confluence fetch (from demo space if seeded, else site-wide)
-  let confResult = { pages: [], truncated: false, totalFetched: 0 };
-  try {
-    confResult = await listConfluencePages(demoState?.spaceId || null, 250);
-    if (confResult.pages.length === 0 && demoState?.spaceId) {
-      confResult = await listConfluencePages(null, 250);
-    }
-  } catch (err) {
-    scanErrors.push(`Confluence scan error: ${err.message}`);
-    confResult = { pages: [], truncated: true, totalFetched: 0 };
-  }
-
-  const confluencePages = [...confResult.pages];
-
-  // Hydrate any missing seeded demo pages explicitly so large spaces never drop them
-  const demoPageIds = new Set(Object.values(demoState?.confluencePages || {}).map(String));
-  const fetchedIds = new Set(confluencePages.map((p) => String(p.id)));
-  const missingDemoPageIds = [...demoPageIds].filter((id) => !fetchedIds.has(id));
-  if (missingDemoPageIds.length > 0) {
-    const hydrated = await Promise.allSettled(missingDemoPageIds.map((id) => getConfluencePage(id)));
-    for (const res of hydrated) {
-      if (res.status === 'fulfilled' && res.value?.id) {
-        confluencePages.unshift(res.value);
-      } else if (res.status === 'rejected') {
-        scanErrors.push(`Missing demo Confluence doc: ${res.reason?.message || 'unreadable'}`);
-      }
-    }
-  }
 
   // Prioritize active clinical / demo Jira issues BEFORE fetching remote links
   const demoIssueSet = new Set(Object.values(demoState?.issues || {}));
@@ -187,6 +187,92 @@ export async function runProjectAudit({
   }
   if (remoteLinkErrorCount > 0) {
     scanErrors.push(`Failed to read Jira remote links for ${remoteLinkErrorCount} clinical issue(s)`);
+  }
+
+  // Technical Privacy Boundary: ONLY scan explicitly configured non-PHI engineering Confluence spaces
+  // (or active demo space). When NO space is configured yet, NEVER enumerate site-wide Confluence spaces —
+  // fetch ONLY exact pageIds explicitly referenced by scoped Jira issues!
+  const boundSpaceIds = [
+    ...new Set([
+      ...(projectConfig?.allowedSpaceIds || []).map(String),
+      ...(demoState?.spaceId ? [String(demoState.spaceId)] : [])
+    ].filter(Boolean))
+  ].sort();
+
+  const confluencePages = [];
+  const seenPageIds = new Set();
+  let confluenceTruncated = false;
+  let confluenceFetched = 0;
+  let confluenceScopeMode = boundSpaceIds.length > 0 ? 'BOUND_SPACE' : 'LINKED_PAGES_ONLY';
+
+  if (boundSpaceIds.length > 0) {
+    for (const sid of boundSpaceIds) {
+      try {
+        const res = await listConfluencePages(sid, 250);
+        confluenceFetched += res.totalFetched || 0;
+        if (res.truncated) {
+          confluenceTruncated = true;
+          if (res.truncationReason) scanErrors.push(res.truncationReason);
+        }
+        for (const p of res.pages || []) {
+          const pid = String(p.id);
+          if (!seenPageIds.has(pid)) {
+            seenPageIds.add(pid);
+            confluencePages.push(p);
+          }
+        }
+      } catch (err) {
+        scanErrors.push(`Confluence space ${sid} scan error: ${err.message}`);
+        confluenceTruncated = true;
+      }
+    }
+  } else {
+    // Strictly linked-pages-only fetch: zero site-wide Confluence page body enumeration!
+    const referencedPageIds = new Set();
+    for (const issue of prioritizedIssues) {
+      for (const pid of extractExplicitConfluencePageIds(issue, remoteLinksByIssue[issue.key] || [])) {
+        referencedPageIds.add(String(pid));
+      }
+    }
+    const idsToFetch = [...referencedPageIds].sort().slice(0, 60);
+    if (referencedPageIds.size > 60) {
+      confluenceTruncated = true;
+      scanErrors.push(`Linked Confluence page reference limit (60) exceeded (${referencedPageIds.size} referenced).`);
+    }
+    const hydrated = await Promise.allSettled(idsToFetch.map((id) => getConfluencePage(id)));
+    for (let i = 0; i < hydrated.length; i++) {
+      const res = hydrated[i];
+      if (res.status === 'fulfilled' && res.value?.id) {
+        const pid = String(res.value.id);
+        if (!seenPageIds.has(pid)) {
+          seenPageIds.add(pid);
+          confluencePages.push(res.value);
+          confluenceFetched += 1;
+        }
+      } else if (res.status === 'rejected') {
+        scanErrors.push(
+          `Unable to read linked Confluence page ${idsToFetch[i]}: ${res.reason?.message || 'unreadable'}`
+        );
+      }
+    }
+  }
+
+  // Hydrate any missing seeded demo pages or explicitly requested reverse-lookup pages
+  const demoPageIds = new Set(Object.values(demoState?.confluencePages || {}).map(String));
+  const extraPageIds = new Set([...demoPageIds, ...(ensurePageIds || []).map(String).filter(Boolean)]);
+  const missingPageIds = [...extraPageIds].filter((id) => !seenPageIds.has(id));
+  if (missingPageIds.length > 0) {
+    const hydrated = await Promise.allSettled(missingPageIds.map((id) => getConfluencePage(id)));
+    for (const res of hydrated) {
+      if (res.status === 'fulfilled' && res.value?.id) {
+        const pid = String(res.value.id);
+        seenPageIds.add(pid);
+        confluencePages.unshift(res.value);
+        confluenceFetched += 1;
+      } else if (res.status === 'rejected') {
+        scanErrors.push(`Missing referenced Confluence doc: ${res.reason?.message || 'unreadable'}`);
+      }
+    }
   }
 
   // Prioritize active clinical / demo Confluence docs for Teamwork Graph queries
@@ -220,13 +306,16 @@ export async function runProjectAudit({
   const scanCoverage = {
     complete:
       !jiraSearchResult.truncated &&
-      !confResult.truncated &&
+      !confluenceTruncated &&
       !remoteLinksTruncated &&
       scanErrors.length === 0,
     jiraFetched: jiraSearchResult.totalFetched,
     jiraTruncated: Boolean(jiraSearchResult.truncated),
-    confluenceFetched: confResult.totalFetched,
-    confluenceTruncated: Boolean(confResult.truncated),
+    confluenceFetched,
+    confluenceTruncated,
+    confluenceScopeMode,
+    boundSpaceIds,
+    boundSpaceNames: projectConfig?.allowedSpaceNames || (demoState?.spaceId ? { [String(demoState.spaceId)]: demoState.spaceName || String(demoState.spaceId) } : {}),
     remoteLinksFetched: remoteLinksTarget.length,
     remoteLinksTruncated,
     errors: scanErrors
@@ -236,7 +325,10 @@ export async function runProjectAudit({
     projectKey: resolvedKey,
     projectName: projectDetails?.name || resolvedKey,
     siteUrl: effectiveSiteUrl,
-    releaseVersion: releaseVersion || demoState?.releaseVersion || `${resolvedKey}-Release-Candidate`,
+    releaseVersion:
+      (releaseVersion && String(releaseVersion).trim()) ||
+      demoState?.releaseVersion ||
+      `${resolvedKey}-Release-Candidate`,
     jiraIssues,
     remoteLinksByIssue,
     confluencePages,
@@ -261,9 +353,8 @@ export async function runProjectAudit({
 
 /**
  * Inspect clinical guardrails for a single Jira issue (Jira Issue Panel + Rovo/MCP tool).
- * Explicitly classifies INVALID_KEY, NOT_FOUND, FORBIDDEN, OUT_OF_SCAN_SCOPE, and OUT_OF_CLINICAL_SCOPE.
  */
-export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '' }) {
+export async function inspectSingleIssue({ issueKey, releaseVersion = null, cloudId = null, siteUrl = '' }) {
   let issue;
   try {
     issue = await getIssueByKey(issueKey);
@@ -276,10 +367,9 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
     };
   }
 
-  // Always trust the canonical key returned by Jira (handles moved issues cleanly!)
   const canonicalKey = issue.key;
   const projectKey = issue?.fields?.project?.key;
-  const audit = await runProjectAudit({ projectKey, cloudId, siteUrl });
+  const audit = await runProjectAudit({ projectKey, releaseVersion, cloudId, siteUrl });
 
   if (audit.error || audit.needsProject) {
     return { ok: false, status: 'PROJECT_ERROR', issueKey: canonicalKey, ...audit };
@@ -300,6 +390,7 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
       ok: true,
       status: 'OUT_OF_SCAN_SCOPE',
       projectKey,
+      releaseVersion: audit.releaseVersion,
       issueKey: canonicalKey,
       role: 'UNKNOWN',
       safetyClass: 'Unclassified',
@@ -340,7 +431,7 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
       ? [
           'IEC 62304 §5.5.3 — Detailed software unit design & acceptance criteria mandatory',
           'IEC 62304 §7.1–7.3 — ISO 14971 hazard risk control traceability & zero drift mandatory',
-          'IEC 62304 §5.7 — Objective HIL/boundary verification evidence mandatory prior to release'
+          'IEC 62304 §5.7 — Objective HIL/boundary verification bound to target releaseVersion mandatory prior to release'
         ]
       : safetyClass === 'Class-B'
         ? [
@@ -359,9 +450,11 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
     ok: true,
     status: target ? 'IN_CLINICAL_SCOPE' : 'OUT_OF_CLINICAL_SCOPE',
     projectKey,
+    releaseVersion: audit.releaseVersion,
     issueKey: canonicalKey,
     role: target?.role || 'NON_CLINICAL',
     safetyClass,
+    isSyntheticDemoItem: Boolean(target?.isSyntheticDemoItem),
     summary: issue.fields?.summary,
     statusName: issue.fields?.status?.name,
     projectScore: audit.score,
@@ -387,6 +480,7 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
         ]
       : [
           `Safety Classification: ${safetyClass} (${audit.standard})`,
+          `Target Release: ${audit.releaseVersion}`,
           ...(req?.driftedDocs?.length
             ? [
                 `BLOCKING DRIFT: Linked Confluence Hazard doc(s) invalidated — ${req.driftedDocs
@@ -395,10 +489,12 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
               ]
             : []),
           ...(req && !req.isVerified
-            ? [`VERIFICATION REQUIRED: Current PASSED objective verification evidence is required before release sign-off.`]
+            ? [
+                `VERIFICATION REQUIRED: Current PASSED objective verification bound to ${audit.releaseVersion} (with traceable evidenceRef) is required before release sign-off.`
+              ]
             : []),
           ...(capa && !capa.mitigated
-            ? [`SAFETY CAPA OPEN: Document verified mitigation & close ${canonicalKey} before release.`]
+            ? [`SAFETY CAPA OPEN (${capa.capaState}): Document verified mitigation & confirm Jira Done closure on ${canonicalKey}.`]
             : []),
           'Non-PHI Scope: Keep patient-identifiable data out of engineering issues, telemetry, and MCP prompts.'
         ]
@@ -407,8 +503,15 @@ export async function inspectSingleIssue({ issueKey, cloudId = null, siteUrl = '
 
 /**
  * Inspect reverse Jira requirement traceability & drift for a Confluence page (Content Byline Radar).
+ * Works cleanly even across isolated Jira/Confluence Forge KVS namespaces because complianceEngine
+ * also reconciles embedded ISO 14971 review tables straight from the Confluence page HTML.
  */
-export async function inspectConfluencePageContext({ pageId, cloudId = null, siteUrl = '', projectKey: explicitKey = null }) {
+export async function inspectConfluencePageContext({
+  pageId,
+  cloudId = null,
+  siteUrl = '',
+  projectKey: explicitKey = null
+}) {
   const user = await getCurrentUser();
   const [page, userMeta] = await Promise.all([
     getConfluencePage(pageId),
@@ -431,7 +534,12 @@ export async function inspectConfluencePageContext({ pageId, cloudId = null, sit
       }
     }
     if (projectKey) {
-      audit = await runProjectAudit({ projectKey, cloudId, siteUrl });
+      audit = await runProjectAudit({
+        projectKey,
+        cloudId,
+        siteUrl,
+        ensurePageIds: [String(pageId)]
+      });
     }
   } catch (err) {
     console.warn('Confluence Radar Jira lookup fallback:', err.message);
@@ -508,7 +616,7 @@ export async function inspectConfluencePageContext({ pageId, cloudId = null, sit
 /**
  * Remediate ISO 14971 Hazard Drift.
  * Enforces explicit human rationale & explicit determination (ACCEPTABLE / MITIGATION_REQUIRED / NEEDS_REVIEW),
- * verifies project/issue integrity, updates Confluence FIRST, then Jira comment, then KVS baseline.
+ * rejects synthetic demo payloads on non-demo targets, updates Confluence FIRST, then Jira comment, then KVS.
  */
 export async function remediateHazardDrift({
   projectKey,
@@ -548,7 +656,6 @@ export async function remediateHazardDrift({
     };
   }
 
-  // Verify the Jira requirement exists and resolve canonical key & project from Jira itself
   const issue = await getIssueByKey(requirementKey);
   const canonicalReqKey = issue.key;
   const issueProjectKey = issue?.fields?.project?.key;
@@ -558,6 +665,17 @@ export async function remediateHazardDrift({
       success: false,
       status: 'PROJECT_MISMATCH',
       message: `Issue ${canonicalReqKey} belongs to project ${issueProjectKey}, not ${projectKey}.`
+    };
+  }
+
+  const demoState = await getDemoState(issueProjectKey);
+  const isDemoTarget =
+    isIssueInActiveDemoBatch(demoState, canonicalReqKey) && isPageInActiveDemoBatch(demoState, pageId);
+  if (!isDemoTarget && looksLikeSyntheticText(trimmedRationale)) {
+    return {
+      success: false,
+      status: 'SYNTHETIC_EVIDENCE_REJECTED',
+      message: `Synthetic demo review rationale cannot be recorded against non-demo engineering items (${canonicalReqKey} / page ${pageId}).`
     };
   }
 
@@ -590,7 +708,7 @@ export async function remediateHazardDrift({
     jiraCommentError = err.message;
   }
 
-  // Step 3: Persist KVS baseline ONLY after Confluence write succeeded
+  // Step 3: Persist independent KVS baseline ONLY after Confluence write succeeded
   await saveHazardBaseline(issueProjectKey, baselineKey, {
     status: normalizedDet === 'ACCEPTABLE' ? 'SYNCHRONIZED' : 'OPEN_REVIEW',
     determination: normalizedDet,
@@ -625,21 +743,25 @@ export async function remediateHazardDrift({
 
 /**
  * Record objective IEC 62304 verification test evidence.
- * Validates outcome/protocolId/buildRef/notes strictly, writes Jira comment FIRST,
- * then KVS ledger, and separates optional Jira ticket closure from recording results.
+ * Strictly requires protocolId, outcome, releaseVersion, buildRef, traceable evidenceRef (>= 4 chars),
+ * and notes (>= 8 chars). Rejects synthetic demo evidence against non-demo issues, writes Jira comment
+ * FIRST, then concurrency-safe independent KVS event key, then optional Jira closure.
  */
 export async function recordVerificationEvidence({
   projectKey,
   issueKey,
   protocolId,
   outcome,
+  releaseVersion,
   buildRef,
-  evidenceRef = '',
+  evidenceRef,
   notes,
-  closeJiraIssue = false
+  closeJiraIssue = false,
+  syntheticDemo = false
 }) {
   const normalizedOutcome = String(outcome || '').trim().toUpperCase();
   const cleanProtocol = String(protocolId || '').trim();
+  const cleanRelease = String(releaseVersion || '').trim();
   const cleanBuild = String(buildRef || '').trim();
   const cleanNotes = String(notes || '').trim();
   const cleanEvidenceRef = String(evidenceRef || '').trim();
@@ -651,12 +773,12 @@ export async function recordVerificationEvidence({
       message: `Invalid outcome "${outcome}". Must be PASSED, FAILED, or CONDITIONAL.`
     };
   }
-  if (!cleanProtocol || !cleanBuild || cleanNotes.length < 8) {
+  if (!cleanProtocol || !cleanRelease || !cleanBuild || cleanEvidenceRef.length < 4 || cleanNotes.length < 8) {
     return {
       success: false,
       status: 'VALIDATION_ERROR',
       message:
-        'Objective verification requires non-empty protocolId, buildRef, and notes (>= 8 chars). ClinGate does not auto-fill test results.'
+        'Objective verification requires non-empty protocolId, releaseVersion, buildRef, traceable evidenceRef (>= 4 chars), and notes (>= 8 chars). ClinGate does not auto-fill test results.'
     };
   }
 
@@ -672,24 +794,45 @@ export async function recordVerificationEvidence({
     };
   }
 
+  const demoState = await getDemoState(issueProjectKey);
+  const isDemoTarget = isIssueInActiveDemoBatch(demoState, canonicalKey);
+  const payloadIsSynthetic =
+    Boolean(syntheticDemo) || looksLikeSyntheticText(cleanEvidenceRef) || looksLikeSyntheticText(cleanNotes);
+
+  if (!isDemoTarget && payloadIsSynthetic) {
+    return {
+      success: false,
+      status: 'SYNTHETIC_EVIDENCE_REJECTED',
+      message: `Synthetic demo verification evidence cannot be recorded against non-demo issue ${canonicalKey}.`
+    };
+  }
+
+  const issueRevisionHash = computeRequirementRevisionHash(
+    issue.fields?.summary || '',
+    extractTextFromAdf(issue.fields?.description)
+  );
+
   const user = await getCurrentUser();
   const record = {
     protocolId: cleanProtocol,
     outcome: normalizedOutcome,
+    releaseVersion: cleanRelease,
     buildRef: cleanBuild,
     evidenceRef: cleanEvidenceRef,
     notes: cleanNotes,
+    issueRevisionHash,
     recordedBy: user?.displayName || 'Verification Engineer',
-    recordedAt: new Date().toISOString()
+    recordedAt: new Date().toISOString(),
+    syntheticDemo: Boolean(isDemoTarget && payloadIsSynthetic)
   };
 
   // Step 1: Write Jira audit trail comment FIRST (if Jira rejects write, KVS is NOT polluted!)
   await addCommentToIssue(
     canonicalKey,
-    `[ClinGate IEC 62304 Verification Evidence]\nProtocol: ${record.protocolId}\nOutcome: ${record.outcome}\nBuild Reference: ${record.buildRef}${record.evidenceRef ? `\nEvidence Reference: ${record.evidenceRef}` : ''}\nRecorded By: ${record.recordedBy}\nTimestamp (UTC): ${record.recordedAt}\nNotes: ${record.notes}`
+    `[ClinGate IEC 62304 Verification Evidence]\nRelease Version: ${record.releaseVersion}\nProtocol: ${record.protocolId}\nOutcome: ${record.outcome}\nBuild Reference: ${record.buildRef}\nEvidence Reference: ${record.evidenceRef}\nRecorded By: ${record.recordedBy}\nTimestamp (UTC): ${record.recordedAt}\nNotes: ${record.notes}`
   );
 
-  // Step 2: Persist in KVS verification ledger
+  // Step 2: Persist in concurrency-safe per-event KVS key
   await saveVerificationRecord(issueProjectKey, canonicalKey, record);
 
   // Step 3: Optionally close Jira ticket ONLY when caller explicitly requests closeJiraIssue=true AND outcome is PASSED
@@ -713,7 +856,8 @@ export async function recordVerificationEvidence({
 }
 
 /**
- * Mitigate & close a Safety-Critical CAPA issue with explicit human summary (no fabricated defaults).
+ * Mitigate & close a Safety-Critical CAPA issue with explicit separation between
+ * mitigation-recorded vs closed-in-Jira (ZERO 5-minute bypass window!).
  */
 export async function mitigateCapa({ projectKey, issueKey, mitigationSummary, closeJiraIssue = true }) {
   const cleanSummary = String(mitigationSummary || '').trim();
@@ -737,30 +881,57 @@ export async function mitigateCapa({ projectKey, issueKey, mitigationSummary, cl
     };
   }
 
+  const demoState = await getDemoState(issueProjectKey);
+  if (!isIssueInActiveDemoBatch(demoState, canonicalKey) && looksLikeSyntheticText(cleanSummary)) {
+    return {
+      success: false,
+      status: 'SYNTHETIC_EVIDENCE_REJECTED',
+      message: `Synthetic demo CAPA mitigation cannot be recorded against non-demo issue ${canonicalKey}.`
+    };
+  }
+
   const user = await getCurrentUser();
-  const record = {
-    mitigated: true,
-    mitigationSummary: cleanSummary,
-    approvedBy: user?.displayName || 'Quality & Regulatory Reviewer',
-    approvedAt: new Date().toISOString()
-  };
+  const approvedAt = new Date().toISOString();
+  const approvedBy = user?.displayName || 'Quality & Regulatory Reviewer';
 
   // Step 1: Write Jira comment FIRST
   await addCommentToIssue(
     canonicalKey,
-    `[ClinGate CAPA Mitigation — FDA QMSR / ISO 13485]\nStatus: MITIGATED & VERIFIED BY HUMAN REVIEWER\nApproved By: ${record.approvedBy}\nTimestamp (UTC): ${record.approvedAt}\nMitigation Evidence: ${record.mitigationSummary}`
+    `[ClinGate CAPA Mitigation — FDA QMSR / ISO 13485]\nStatus: MITIGATION EVIDENCE RECORDED BY HUMAN REVIEWER\nApproved By: ${approvedBy}\nTimestamp (UTC): ${approvedAt}\nMitigation Evidence: ${cleanSummary}`
   );
 
   // Step 2: Transition Jira ticket if requested
-  const jiraTransitioned = closeJiraIssue ? await transitionIssueToDone(canonicalKey) : false;
+  const alreadyDone =
+    issue?.fields?.status?.statusCategory?.key === 'done' ||
+    /^(done|closed|resolved|verified|passed)$/i.test(issue?.fields?.status?.name || '');
+  const jiraTransitioned = alreadyDone
+    ? true
+    : closeJiraIssue
+      ? await transitionIssueToDone(canonicalKey)
+      : false;
 
-  // Step 3: Save KVS CAPA record
+  const closureState = jiraTransitioned
+    ? 'CLOSED_IN_JIRA'
+    : 'MITIGATION_RECORDED_PENDING_JIRA_CLOSE';
+
+  const record = {
+    mitigationRecorded: true,
+    mitigated: Boolean(jiraTransitioned),
+    closureState,
+    jiraTransitioned: Boolean(jiraTransitioned),
+    mitigationSummary: cleanSummary,
+    approvedBy,
+    approvedAt
+  };
+
+  // Step 3: Save independent KVS CAPA record
   await saveCapaMitigation(issueProjectKey, canonicalKey, record);
 
   return {
     success: true,
     projectKey: issueProjectKey,
     issueKey: canonicalKey,
+    closureState,
     record,
     transitionedToDone: jiraTransitioned,
     steps: {
@@ -773,9 +944,7 @@ export async function mitigateCapa({ projectKey, issueKey, mitigationSummary, cl
 
 /**
  * Archive an independently recomputable SHA-256 Release Readiness Snapshot once the gate passes.
- * Enforces identical canCertify checks across UI, Rovo, and MCP, checks expectedSnapshotHash if given,
- * defaults publishToConfluence=false for external tools unless explicitly opted-in, and stores the full
- * evidenceSnapshot alongside signedPayload so any third party can independently recompute the hash.
+ * Evaluates strictly against the requested releaseVersion so RC1 passes can NEVER archive RC2.
  */
 export async function issueReleaseCertificate({
   projectKey,
@@ -803,6 +972,7 @@ export async function issueReleaseCertificate({
     return {
       success: false,
       blocked: true,
+      releaseVersion: audit.releaseVersion,
       score: audit.score,
       verdict: audit.verdict,
       verdictLabel: audit.verdictLabel,
@@ -813,7 +983,7 @@ export async function issueReleaseCertificate({
       message:
         audit.verdict === 'INCOMPLETE_SCAN'
           ? `Sign-off blocked: audit scan is incomplete (${audit.scanCoverage.errors.join('; ') || 'truncated results'}).`
-          : `Sign-off blocked: verdict is ${audit.verdict} (${audit.score}/100) with ${audit.blockers.length} critical blocker(s) and ${audit.warnings.length} warning(s). Resolve all findings first.`
+          : `Sign-off blocked for ${audit.releaseVersion}: verdict is ${audit.verdict} (${audit.score}/100) with ${audit.blockers.length} critical blocker(s) and ${audit.warnings.length} warning(s). Resolve all findings first.`
     };
   }
 
@@ -837,7 +1007,7 @@ export async function issueReleaseCertificate({
   const versionLabel = String(releaseVersion || audit.releaseVersion || `${audit.projectKey}-RC`).trim();
 
   const signedPayload = {
-    schemaVersion: '2.0',
+    schemaVersion: EVIDENCE_SCHEMA_VERSION,
     standard: audit.standard,
     projectKey: audit.projectKey,
     releaseVersion: versionLabel,
@@ -861,22 +1031,25 @@ export async function issueReleaseCertificate({
 
   if (publishToConfluence === true) {
     try {
-      const demoState = await getDemoState(audit.projectKey);
-      let spaceId = requestedSpaceId || demoState?.spaceId || null;
+      const [demoState, projectConfig] = await Promise.all([
+        getDemoState(audit.projectKey),
+        getProjectConfig(audit.projectKey)
+      ]);
+      const spaceId =
+        requestedSpaceId ||
+        projectConfig?.allowedSpaceIds?.[0] ||
+        demoState?.spaceId ||
+        null;
+
       if (!spaceId) {
-        const spaces = await listConfluenceSpaces();
-        const candidate =
-          spaces.find((s) => s.type === 'global' && s.status === 'current') || spaces[0];
-        spaceId = candidate?.id || null;
-      }
-      if (!spaceId) {
-        confluencePublishError = 'No target Confluence spaceId available for snapshot publication.';
+        confluencePublishError =
+          'No configured engineering Confluence spaceId bound to this project. Bind a non-PHI engineering space or specify spaceId explicitly.';
       } else {
         const rowsHtml = audit.requirements
           .map((r) => {
             const latestVerStr =
               r.latestVerificationSnapshots
-                ?.map((v) => `${v.protocolId}: ${v.outcome} (${v.buildRef || 'n/a'})`)
+                ?.map((v) => `${v.protocolId}: ${v.outcome} [${v.releaseVersion || 'unbound'} · ${v.buildRef || 'n/a'} · ${v.evidenceRef || 'no-ref'}]`)
                 .join('; ') || 'N/A';
             return `<tr><td><strong>${escapeXml(r.key)}</strong></td><td>${escapeXml(r.safetyClass)}</td><td>${escapeXml(r.summary)}</td><td>${escapeXml(r.hazardDocs.map((d) => `${d.title} (v${d.versionNumber})`).join(', ') || 'N/A')}</td><td>${escapeXml(latestVerStr)}</td></tr>`;
           })
@@ -966,7 +1139,11 @@ export async function verifyStoredCertificate({ projectKey, sha256 }) {
   const certs = await getReleaseCertificates(projectKey);
   const cert = certs.find((c) => c.sha256 === sha256);
   if (!cert) {
-    return { valid: false, reason: 'Snapshot not found in project Audit Vault.' };
+    return {
+      valid: false,
+      verificationStatus: 'NOT_FOUND',
+      reason: 'Snapshot not found in project Audit Vault.'
+    };
   }
   return verifyCertificateIntegrity(cert);
 }
@@ -977,4 +1154,40 @@ export async function recordUserProjectSelection({ projectKey, siteUrl = '' }) {
     await setUserActiveProjectMeta(user.accountId, { projectKey, siteUrl });
   }
   return { ok: true };
+}
+
+/**
+ * Bind specific non-PHI engineering Confluence space(s) to a Jira project so ClinGate
+ * enforces a strict technical boundary and never scans arbitrary unrelated Confluence spaces.
+ */
+export async function configureProjectConfluenceScope({ projectKey, spaceIds = [] }) {
+  if (!projectKey) {
+    return { ok: false, error: 'projectKey is required.' };
+  }
+  const spaces = await listConfluenceSpaces();
+  const spaceNameMap = {};
+  for (const s of spaces) {
+    spaceNameMap[String(s.id)] = s.name || String(s.id);
+  }
+  const cleanIds = [...new Set((spaceIds || []).map(String).filter(Boolean))].sort();
+  const allowedSpaceNames = {};
+  for (const id of cleanIds) {
+    allowedSpaceNames[id] = spaceNameMap[id] || id;
+  }
+  const saved = await setProjectConfig(projectKey, {
+    allowedSpaceIds: cleanIds,
+    allowedSpaceNames
+  });
+  return { ok: true, config: saved };
+}
+
+export async function listAvailableConfluenceSpaces() {
+  const spaces = await listConfluenceSpaces();
+  return spaces.map((s) => ({
+    id: String(s.id),
+    key: s.key || '',
+    name: s.name || String(s.id),
+    type: s.type || 'global',
+    status: s.status || 'current'
+  }));
 }

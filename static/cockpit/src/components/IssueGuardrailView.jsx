@@ -66,6 +66,7 @@ export default function IssueGuardrailView({ issueKey }) {
           issueKey: action.issueKey,
           protocolId: action.protocolId,
           outcome: action.outcome,
+          releaseVersion: action.releaseVersion,
           buildRef: action.buildRef,
           evidenceRef: action.evidenceRef,
           notes: action.notes,
@@ -216,7 +217,14 @@ export default function IssueGuardrailView({ issueKey }) {
                   <button
                     type="button"
                     className="cg-btn cg-btn-danger-soft cg-btn-sm"
-                    onClick={() => setModal({ type: 'verify', issueKey: f.issueKey })}
+                    onClick={() =>
+                      setModal({
+                        type: 'verify',
+                        issueKey: f.issueKey,
+                        releaseVersion: data.releaseVersion,
+                        isSyntheticDemoTarget: Boolean(data.isSyntheticDemoItem)
+                      })
+                    }
                   >
                     <ClipboardCheck size={12} /> Log Verification Evidence
                   </button>
@@ -280,7 +288,13 @@ export default function IssueGuardrailView({ issueKey }) {
         </div>
       </div>
 
-      <RemediationModal modal={modal} busy={busy} hasDemoSeed={false} onClose={() => setModal(null)} onSubmit={handleModalSubmit} />
+      <RemediationModal
+        modal={modal}
+        busy={busy}
+        isSyntheticDemoTarget={Boolean(modal?.isSyntheticDemoTarget)}
+        onClose={() => setModal(null)}
+        onSubmit={handleModalSubmit}
+      />
     </div>
   );
 }
