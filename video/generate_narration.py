@@ -10,14 +10,14 @@ OUT_DIR = Path(__file__).parent / "narration"
 SCENES = [
     {
         "id": "01_hook",
-        "title": "Why RC2 Is Blocked After RC1 Passed",
-        "screen_cue": "ClinGate Cover Banner -> split highlight: Jira REQ-102 change (10.0 -> 12.5 mL/hr) vs older Confluence Hazard Analysis v1",
+        "title": "10.0 to 12.5 mL/hr: Why RC2 Is Blocked After RC1 Passed",
+        "screen_cue": "Immediate zoom (first 10s!): Jira REQ-102 change (10.0 -> 12.5 mL/hr) -> VER-203 RC1 PASSED badge vs RC2 BLOCKED gauge -> quick cut to ClinGate title card",
         "text": (
-            "Yesterday, clinical QA approved release candidate one. So why is release candidate two blocked today, "
-            "and who can close the gap? In medical device software governed by IEC 62304, ISO 14971, and FDA QMSR "
-            "under ISO 13485, raising a Class-C firmware bolus limit in Jira from 10.0 to 12.5 milliliters per hour "
-            "silently invalidates the approved Confluence Hazard Analysis. Meet ClinGate: a 100 percent native "
-            "Atlassian Forge traceability and human release readiness assistant for non-PHI engineering controls."
+            "One firmware edit: bolus clamp raised from 10.0 to 12.5 milliliters per hour. "
+            "Release candidate one passed yesterday — so why is release candidate two blocked today? "
+            "Because that single Jira change silently invalidated both the Confluence hazard baseline and prior RC1 tests. "
+            "Meet ClinGate: a 100 percent native Atlassian Forge traceability and human release readiness assistant "
+            "for IEC 62304, ISO 14971, and FDA QMSR non-PHI engineering design controls."
         ),
     },
     {
@@ -59,25 +59,25 @@ SCENES = [
     },
     {
         "id": "05_fail_closed_and_remediate",
-        "title": "Fail-Closed Regression Check & Human-in-the-Loop Remediation",
-        "screen_cue": "Log a synthetic FAILED test result on RC2 -> confirm gate stays BLOCKED -> record explicit human ACCEPTABLE ISO 14971 review, PASSED verification with buildRef, and CAPA closure -> reach 100/100 CLEARED FOR HUMAN SIGN-OFF",
+        "title": "Spec-Revision Invalidation & Human-in-the-Loop Remediation",
+        "screen_cue": "Show RC1 pass blocked on RC2 + live edit of a verified requirement spec immediately invalidating prior test -> record explicit ACCEPTABLE ISO 14971 review, fresh RC2 PASSED HIL evidence with buildRef + evidenceRef, and close CAPA-09 -> reach CLEARED FOR HUMAN SIGN-OFF",
         "text": (
-            "Watch ClinGate's fail-closed release controls in action: VER-203 only holds an older RC1 pass, so RC2 stays "
-            "blocked — and any newer FAILED result immediately supersedes prior passes or Jira Done statuses. Next, a human "
-            "reviewer records an explicit ACCEPTABLE ISO 14971 design change review into Confluence, logs fresh RC2 PASSED "
-            "HIL evidence with build SHA and traceable evidence reference on VER-203, and closes CAPA-09 in Jira. Every "
-            "blocker clears, unlocking Cleared for Human Sign-Off."
+            "Watch ClinGate's fail-closed engineering controls: every verification record locks the target release, build SHA, "
+            "traceable evidence reference, and each linked requirement's content hash. Edit a requirement under the same RC2 "
+            "release — or log a newer FAILED run — and older passes invalidate immediately, even if the hazard page alone is "
+            "re-reviewed. Next, a human reviewer records an explicit ACCEPTABLE ISO 14971 review into Confluence, logs fresh "
+            "RC2 PASSED HIL evidence on VER-203, and closes CAPA-09 in Jira — unlocking Cleared for Human Sign-Off."
         ),
     },
     {
         "id": "06_sha256_verify",
-        "title": "Independently Recomputable SHA-256 Release Readiness Snapshot",
-        "screen_cue": "Click Archive Release Snapshot -> open SHA-256 Audit Vault -> click Recompute & Verify SHA-256 and Inspect Evidence Snapshot -> open optional Confluence snapshot",
+        "title": "Independently Recomputable Schema v3.1 SHA-256 Snapshot",
+        "screen_cue": "Optional Lock Build SHA -> Click Archive Release Snapshot -> open SHA-256 Audit Vault -> click Recompute & Verify SHA-256 (show 3 green per-field checks) and Inspect Evidence Snapshot -> open optional Confluence snapshot",
         "text": (
-            "Finally, one click archives a schema v3.0 SHA-256 Release Readiness Snapshot in Forge KVS, embedding every "
-            "requirement, per-requirement hazard control link, Confluence page version, release-bound verification build "
-            "and evidence reference, and CAPA closure state. Clicking Recompute and Verify SHA-256 proves independently "
-            "that no raw evidence is missing or altered, with an optional traceability snapshot published to Confluence."
+            "Finally, one click archives a schema version 3.1 SHA-256 Release Readiness Snapshot in Forge KVS, embedding "
+            "every requirement revision, per-requirement hazard control link, Confluence version, release and build-bound "
+            "verification record, and CAPA state. Clicking Recompute and Verify SHA-256 independently validates payload hash, "
+            "raw evidence presence, and evidence fingerprint — refusing green checkmarks if raw evidence is ever missing."
         ),
     },
     {

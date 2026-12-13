@@ -11,6 +11,7 @@ export default function RemediationModal({ modal, busy, isSyntheticDemoTarget = 
   const [notes, setNotes] = useState('');
   const [closeJiraIssue, setCloseJiraIssue] = useState(false);
   const [releaseVersion, setReleaseVersion] = useState('');
+  const [targetBuildRef, setTargetBuildRef] = useState('');
   const [publishToConfluence, setPublishToConfluence] = useState(true);
 
   useEffect(() => {
@@ -25,6 +26,7 @@ export default function RemediationModal({ modal, busy, isSyntheticDemoTarget = 
     setNotes('');
     setCloseJiraIssue(false);
     setReleaseVersion(modal.releaseVersion || '');
+    setTargetBuildRef(modal.targetBuildRef || '');
     setPublishToConfluence(true);
   }, [modal]);
 
@@ -115,6 +117,7 @@ export default function RemediationModal({ modal, busy, isSyntheticDemoTarget = 
       onSubmit({
         type: 'cert',
         releaseVersion: releaseVersion.trim(),
+        targetBuildRef: targetBuildRef.trim() || null,
         expectedSnapshotHash: modal.expectedSnapshotHash || null,
         publishToConfluence
       });
@@ -325,6 +328,15 @@ export default function RemediationModal({ modal, busy, isSyntheticDemoTarget = 
                   value={releaseVersion}
                   placeholder="e.g. CardioPulse-v2.4.0-RC2"
                   onChange={(e) => setReleaseVersion(e.target.value)}
+                />
+              </div>
+              <div className="cg-field">
+                <label>Locked Target Build / Commit SHA (optional)</label>
+                <input
+                  className="cg-input cg-mono"
+                  value={targetBuildRef}
+                  placeholder="e.g. cardiopulse-fw-v2.4.0-rc2@e4f91b0"
+                  onChange={(e) => setTargetBuildRef(e.target.value)}
                 />
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>

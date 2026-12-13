@@ -193,9 +193,13 @@ export async function fetchTeamworkGraphContext({
     );
   }
 
+  const sampledPages = confluencePages.slice(0, 3);
+  const sampledIssues = jiraIssues.slice(0, 2);
+  const sampledPageIds = sampledPages.map((p) => String(p.id));
+  const sampledIssueKeys = sampledIssues.map((i) => i.key).filter(Boolean);
+
   // 3. Atomic Confluence Page Owners & Contributors queries (up to 3 prioritized clinical docs)
-  const targetPages = confluencePages.slice(0, 3);
-  for (const page of targetPages) {
+  for (const page of sampledPages) {
     const pageAri = buildConfluencePageAri(cloudId, page.id);
     const shortTitle = `${String(page.title || '').slice(0, 34)} (${page.id})`;
 
@@ -261,7 +265,7 @@ export async function fetchTeamworkGraphContext({
   }
 
   // 4. Linked External Pull Requests probe for top 2 clinical Jira items
-  for (const issue of jiraIssues.slice(0, 2)) {
+  for (const issue of sampledIssues) {
     if (!issue.id) continue;
     const issueAri = buildJiraIssueAri(cloudId, issue.id);
     tasks.push(
@@ -322,7 +326,13 @@ export async function fetchTeamworkGraphContext({
       liveWithSignalsCount,
       forbiddenCount,
       errorCount,
-      totalGraphSignals
+      totalGraphSignals,
+      sampledPagesCount: sampledPages.length,
+      totalCandidatePages: confluencePages.length,
+      sampledPageIds,
+      sampledIssuesCount: sampledIssues.length,
+      totalCandidateIssues: jiraIssues.length,
+      sampledIssueKeys
     }
   };
 }

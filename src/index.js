@@ -71,7 +71,8 @@ export const uiHandler = makeResolver({
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl,
       scopeMode: payload?.scopeMode || 'clinical',
-      releaseVersion: payload?.releaseVersion || null
+      releaseVersion: payload?.releaseVersion || null,
+      targetBuildRef: payload?.targetBuildRef || null
     });
   },
 
@@ -80,6 +81,7 @@ export const uiHandler = makeResolver({
     return inspectSingleIssue({
       issueKey: payload?.issueKey || meta.issueKey,
       releaseVersion: payload?.releaseVersion || null,
+      targetBuildRef: payload?.targetBuildRef || null,
       cloudId: meta.cloudId,
       siteUrl: meta.siteUrl
     });
@@ -145,6 +147,7 @@ export const uiHandler = makeResolver({
     return issueReleaseCertificate({
       projectKey: payload?.projectKey || meta.projectKey,
       releaseVersion: payload?.releaseVersion,
+      targetBuildRef: payload?.targetBuildRef || null,
       expectedSnapshotHash: payload?.expectedSnapshotHash || null,
       publishToConfluence: payload?.publishToConfluence === true,
       spaceId: payload?.spaceId || null,
@@ -170,6 +173,7 @@ export async function auditReleaseGateAction(payload, context) {
   const audit = await runProjectAudit({
     projectKey: payload?.projectKey || context?.extension?.project?.key || null,
     releaseVersion: payload?.releaseVersion || null,
+    targetBuildRef: payload?.targetBuildRef || null,
     cloudId: context?.cloudId || null,
     siteUrl: context?.siteUrl || '',
     requireExplicitProject: true
@@ -182,6 +186,7 @@ export async function auditReleaseGateAction(payload, context) {
   return {
     projectKey: audit.projectKey,
     releaseVersion: audit.releaseVersion,
+    targetBuildRef: audit.targetBuildRef,
     standard: audit.standard,
     phiNotice: audit.phiNotice,
     shipConfidenceScore: audit.score,
@@ -215,6 +220,7 @@ export async function inspectIssueGuardrailsAction(payload, context) {
   return inspectSingleIssue({
     issueKey: payload.issueKey,
     releaseVersion: payload?.releaseVersion || null,
+    targetBuildRef: payload?.targetBuildRef || null,
     cloudId: context?.cloudId || null,
     siteUrl: context?.siteUrl || ''
   });
@@ -267,9 +273,17 @@ export async function recordVerificationEvidenceAction(payload) {
 }
 
 export async function issueReleaseCertificateAction(payload, context) {
+  if (!payload?.releaseVersion || !String(payload.releaseVersion).trim()) {
+    return {
+      success: false,
+      status: 'VALIDATION_ERROR',
+      error: 'Missing required input: releaseVersion (e.g. CardioPulse-v2.4.0-RC2). Ask the user for the exact release label before archiving.'
+    };
+  }
   return issueReleaseCertificate({
     projectKey: payload?.projectKey || context?.extension?.project?.key || null,
-    releaseVersion: payload?.releaseVersion,
+    releaseVersion: payload.releaseVersion,
+    targetBuildRef: payload?.targetBuildRef || null,
     expectedSnapshotHash: payload?.expectedSnapshotHash || null,
     publishToConfluence: payload?.publishToConfluence === true,
     spaceId: payload?.spaceId || null,

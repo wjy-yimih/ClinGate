@@ -52,7 +52,9 @@ modules:
            objective notes. Never assume RC1 passes certify RC2. Keep closeJiraIssue false unless
            explicitly requested.
         5. When canCertify is true and the human explicitly asks to archive a release snapshot,
-           call issue-release-certificate with releaseVersion and expectedSnapshotHash.
+           require an explicit releaseVersion (ask the user if missing), then call
+           issue-release-certificate with releaseVersion, optional targetBuildRef, and
+           expectedSnapshotHash. If scanCoverage.complete is false, report exact missing sources.
       conversationStarters:
         - Check our current Jira project traceability and release readiness score
         - Which requirements have drifted Confluence docs or stale/missing RC2 tests?
@@ -106,6 +108,11 @@ modules:
           type: string
           required: false
           description: Controlled release label to validate verification evidence against.
+        targetBuildRef:
+          title: Target Build Reference
+          type: string
+          required: false
+          description: Optional immutable build tag or Git SHA to require across protocols.
 
     - key: inspect-issue-guardrails
       name: Inspect Issue Guardrails
@@ -123,6 +130,11 @@ modules:
           type: string
           required: false
           description: Optional release label to validate verification bindings against.
+        targetBuildRef:
+          title: Target Build Reference
+          type: string
+          required: false
+          description: Optional build tag or Git SHA to verify linked protocols against.
 
     - key: remediate-hazard-drift
       name: Remediate Hazard Drift
@@ -217,8 +229,13 @@ modules:
         releaseVersion:
           title: Release Version Label
           type: string
+          required: true
+          description: Explicit medical software release label (e.g. CardioPulse-v2.4.0-RC2).
+        targetBuildRef:
+          title: Locked Target Build Reference
+          type: string
           required: false
-          description: Target medical software release label (e.g. CardioPulse-v2.4.0-RC2).
+          description: Optional immutable build tag or Git SHA locked into the snapshot.
         expectedSnapshotHash:
           title: Expected Snapshot SHA-256
           type: string

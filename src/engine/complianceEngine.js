@@ -5,7 +5,7 @@ export const REGULATORY_STANDARD =
   'IEC 62304:2006+AMD1:2015 / ISO 14971:2019 / FDA QMSR (21 CFR 820 · ISO 13485; legacy §820.30/§820.100)';
 
 export const POLICY_PASS_THRESHOLD = 85;
-export const EVIDENCE_SCHEMA_VERSION = '3.0';
+export const EVIDENCE_SCHEMA_VERSION = '3.1';
 export const ALLOWED_OUTCOMES = new Set(['PASSED', 'FAILED', 'CONDITIONAL']);
 export const ALLOWED_DETERMINATIONS = new Set([
   'ACCEPTABLE',
@@ -19,7 +19,9 @@ export const ALLOWED_DETERMINATIONS = new Set([
  * genuine specification edits invalidate stale verification records.
  */
 export function computeRequirementRevisionHash(summary = '', descriptionText = '') {
-  const normalized = `${String(summary || '').trim()}\n${String(descriptionText || '').trim()}`;
+  const normSummary = String(summary || '').replace(/\s+/g, ' ').trim();
+  const normDesc = String(descriptionText || '').replace(/\s+/g, ' ').trim();
+  const normalized = `${normSummary}\n${normDesc}`;
   return createHash('sha256').update(normalized).digest('hex').slice(0, 16);
 }
 
@@ -114,6 +116,7 @@ export function extractEmbeddedHazardReviewsFromHtml(storageHtml = '', pageId = 
     const reviewedAt = rows['review timestamp (utc)'] || '';
     const baselineVerMatch = (rows['baseline page version reviewed'] || '').match(/v?(\d+)/i);
     const baselineVersion = baselineVerMatch ? Number(baselineVerMatch[1]) : null;
+    const reviewedRequirementRevision = (rows['requirement revision hash'] || '').trim() || null;
 
     const record = {
       status: determination === 'ACCEPTABLE' ? 'SYNCHRONIZED' : 'OPEN_REVIEW',
@@ -123,6 +126,7 @@ export function extractEmbeddedHazardReviewsFromHtml(storageHtml = '', pageId = 
       reviewedAt,
       reviewedBy: rows['human reviewer'] || 'Human Reviewer',
       reviewedVersion: baselineVersion !== null ? baselineVersion + 1 : null,
+      reviewedRequirementRevision,
       rationale: rows['engineering rationale'] || '',
       source: 'confluence_page_table'
     };
@@ -372,15 +376,22 @@ export function isSyntheticVerificationRecord(rec) {
  * Enforces:
  * 1. Latest outcome per protocol must be PASSED (newer FAILED/CONDITIONAL supersedes prior PASSED / Jira Done).
  * 2. Every latest record must carry a non-empty traceable evidenceRef (>= 4 chars).
- * 3. When targetReleaseVersion is active, every latest record MUST declare a matching releaseVersion
- *    (unbound legacy records without releaseVersion are marked PENDING_RELEASE_CHECK and NEVER pass!).
- * 4. If requirementRevision is provided and recorded, spec text edits invalidate older runs.
- * 5. Synthetic demo evidence cannot pass on real (non-demo) engineering releases.
+ * 3. When targetReleaseVersion is active, every latest record MUST declare a matching releaseVersion.
+ * 4. When targetBuildRef is active, every latest record MUST match that exact buildRef.
+ * 5. When requirementKey + requirementRevision are evaluated, every latest record MUST carry a matching
+ *    requirement revision hash (in requirementRevisions[reqKey] or requirementRevision); missing or changed
+ *    requirement revision hashes IMMEDIATELY block release (handles 1-to-1 and 1-to-many requirements).
+ * 6. Synthetic demo evidence cannot pass on real (non-demo) engineering releases.
  */
 export function evaluateVerificationEvidence(
   records = [],
   targetReleaseVersion = null,
-  { requirementRevision = null, allowSyntheticDemo = true } = {}
+  {
+    requirementKey = null,
+    requirementRevision = null,
+    targetBuildRef = null,
+    allowSyntheticDemo = true
+  } = {}
 ) {
   const ordered = sortVerificationRecordsNewestFirst(records);
   const byProtocol = new Map();
@@ -402,8 +413,10 @@ export function evaluateVerificationEvidence(
       hasFailure: false,
       hasReleaseMismatch: false,
       hasUnboundRelease: false,
+      hasBuildMismatch: false,
       hasMissingEvidenceRef: false,
       hasStaleRevision: false,
+      hasMissingRequirementRevision: false,
       hasSyntheticEvidenceBlocked: false,
       failureReason: null,
       latestRecord: null,
@@ -412,12 +425,16 @@ export function evaluateVerificationEvidence(
   }
 
   const normalizedTarget = targetReleaseVersion ? String(targetReleaseVersion).trim().toLowerCase() : null;
+  const normalizedTargetBuild = targetBuildRef ? String(targetBuildRef).trim().toLowerCase() : null;
+  const normalizedReqKey = requirementKey ? String(requirementKey).trim().toUpperCase() : null;
 
   let hasFailure = false;
   let hasReleaseMismatch = false;
   let hasUnboundRelease = false;
+  let hasBuildMismatch = false;
   let hasMissingEvidenceRef = false;
   let hasStaleRevision = false;
+  let hasMissingRequirementRevision = false;
   let hasSyntheticEvidenceBlocked = false;
   const reasons = [];
 
@@ -425,12 +442,13 @@ export function evaluateVerificationEvidence(
     const outcome = String(rec?.outcome || '').toUpperCase();
     const proto = rec?.protocolId || 'DEFAULT';
     const recRelease = String(rec?.releaseVersion || '').trim();
+    const recBuild = String(rec?.buildRef || '').trim();
     const recEvidence = String(rec?.evidenceRef || '').trim();
 
     if (outcome !== 'PASSED') {
       hasFailure = true;
       reasons.push(
-        `protocol ${proto} latest outcome is ${outcome || 'UNKNOWN'} (build ${rec?.buildRef || 'unspecified'})`
+        `protocol ${proto} latest outcome is ${outcome || 'UNKNOWN'} (build ${recBuild || 'unspecified'})`
       );
     }
 
@@ -448,7 +466,7 @@ export function evaluateVerificationEvidence(
       if (!recRelease) {
         hasUnboundRelease = true;
         reasons.push(
-          `protocol ${proto} (build ${rec?.buildRef || 'unspecified'}) has no releaseVersion binding — pending verification against ${targetReleaseVersion}`
+          `protocol ${proto} (build ${recBuild || 'unspecified'}) has no releaseVersion binding — pending verification against ${targetReleaseVersion}`
         );
       } else if (recRelease.toLowerCase() !== normalizedTarget) {
         hasReleaseMismatch = true;
@@ -458,11 +476,40 @@ export function evaluateVerificationEvidence(
       }
     }
 
-    if (requirementRevision && rec?.requirementRevision && rec.requirementRevision !== requirementRevision) {
-      hasStaleRevision = true;
-      reasons.push(
-        `protocol ${proto} verified older requirement revision (${rec.requirementRevision}), superseded by current spec (${requirementRevision})`
-      );
+    if (normalizedTargetBuild) {
+      if (!recBuild) {
+        hasBuildMismatch = true;
+        reasons.push(`protocol ${proto} has no buildRef binding for target build "${targetBuildRef}"`);
+      } else if (recBuild.toLowerCase() !== normalizedTargetBuild) {
+        hasBuildMismatch = true;
+        reasons.push(
+          `protocol ${proto} verified build "${recBuild}", not target build "${targetBuildRef}"`
+        );
+      }
+    }
+
+    if (requirementRevision) {
+      const revMap = rec?.requirementRevisions && typeof rec.requirementRevisions === 'object'
+        ? rec.requirementRevisions
+        : null;
+      let recordedRev = null;
+      if (revMap && normalizedReqKey && revMap[normalizedReqKey]) {
+        recordedRev = String(revMap[normalizedReqKey]).trim();
+      } else if (!revMap && rec?.requirementRevision) {
+        recordedRev = String(rec.requirementRevision).trim();
+      }
+
+      if (!recordedRev) {
+        hasMissingRequirementRevision = true;
+        reasons.push(
+          `protocol ${proto} lacks content revision binding for ${normalizedReqKey || 'linked requirement'} (current revision ${requirementRevision})`
+        );
+      } else if (recordedRev !== requirementRevision) {
+        hasStaleRevision = true;
+        reasons.push(
+          `protocol ${proto} verified older ${normalizedReqKey || 'requirement'} revision (${recordedRev}), superseded by current spec (${requirementRevision})`
+        );
+      }
     }
   }
 
@@ -470,8 +517,10 @@ export function evaluateVerificationEvidence(
     !hasFailure &&
     !hasReleaseMismatch &&
     !hasUnboundRelease &&
+    !hasBuildMismatch &&
     !hasMissingEvidenceRef &&
     !hasStaleRevision &&
+    !hasMissingRequirementRevision &&
     !hasSyntheticEvidenceBlocked;
 
   return {
@@ -480,8 +529,10 @@ export function evaluateVerificationEvidence(
     hasFailure,
     hasReleaseMismatch,
     hasUnboundRelease,
+    hasBuildMismatch,
     hasMissingEvidenceRef,
     hasStaleRevision,
+    hasMissingRequirementRevision,
     hasSyntheticEvidenceBlocked,
     failureReason: reasons.length > 0 ? reasons.join('; ') : null,
     latestRecord,
@@ -679,6 +730,7 @@ export function evaluateClinicalCompliance({
   projectName,
   siteUrl = '',
   releaseVersion = null,
+  targetBuildRef = null,
   jiraIssues = [],
   remoteLinksByIssue = {},
   confluencePages = [],
@@ -695,6 +747,8 @@ export function evaluateClinicalCompliance({
     (releaseVersion && String(releaseVersion).trim()) ||
     demoState?.releaseVersion ||
     `${projectKey}-Release-Candidate`;
+  const effectiveTargetBuildRef =
+    targetBuildRef && String(targetBuildRef).trim() ? String(targetBuildRef).trim() : null;
 
   const coverage = {
     complete: scanCoverage ? Boolean(scanCoverage.complete) : true,
@@ -704,14 +758,18 @@ export function evaluateClinicalCompliance({
     confluenceTruncated: Boolean(scanCoverage?.confluenceTruncated),
     confluenceScopeMode: scanCoverage?.confluenceScopeMode || (demoState?.spaceId ? 'BOUND_SPACE' : 'EXPLICIT_INPUT'),
     boundSpaceIds: Array.isArray(scanCoverage?.boundSpaceIds) ? scanCoverage.boundSpaceIds : [],
+    boundSpaceNames: scanCoverage?.boundSpaceNames || {},
     remoteLinksFetched: scanCoverage?.remoteLinksFetched ?? Object.keys(remoteLinksByIssue).length,
     remoteLinksTruncated: Boolean(scanCoverage?.remoteLinksTruncated),
+    kvsTruncated: Boolean(scanCoverage?.kvsTruncated),
+    kvsLedgers: scanCoverage?.kvsLedgers || null,
     errors: Array.isArray(scanCoverage?.errors) ? scanCoverage.errors : []
   };
   if (
     coverage.jiraTruncated ||
     coverage.confluenceTruncated ||
     coverage.remoteLinksTruncated ||
+    coverage.kvsTruncated ||
     coverage.errors.length > 0
   ) {
     coverage.complete = false;
@@ -855,17 +913,48 @@ export function evaluateClinicalCompliance({
 
   const reqByKey = new Map(requirements.map((r) => [r.key, r]));
 
-  // Evaluate each Verification item strictly against effectiveReleaseVersion + evidenceRef + synthetic isolation
+  // Evaluate each Verification item across ALL its linked requirements (1-to-1 AND 1-to-many!)
   const verifications = rawVerifications.map((ver) => {
-    // If linked to exactly one requirement, check against that requirement's content revision hash too
-    const linkedReqs = ver.linkedIssueKeys.map((k) => reqByKey.get(k)).filter(Boolean);
-    const singleReqRevision = linkedReqs.length === 1 ? linkedReqs[0].revisionHash : null;
+    const linkedReqs = [];
+    const seenLinkedReqKeys = new Set();
+    for (const k of ver.linkedIssueKeys) {
+      const r = reqByKey.get(k);
+      if (r && !seenLinkedReqKeys.has(r.key)) {
+        seenLinkedReqKeys.add(r.key);
+        linkedReqs.push(r);
+      }
+    }
+    for (const r of requirements) {
+      if (r.linkedIssueKeys.includes(ver.key) && !seenLinkedReqKeys.has(r.key)) {
+        seenLinkedReqKeys.add(r.key);
+        linkedReqs.push(r);
+      }
+    }
+    linkedReqs.sort((a, b) => a.key.localeCompare(b.key));
 
-    const evalRes = evaluateVerificationEvidence(ver.kvsVerifications, effectiveReleaseVersion, {
-      requirementRevision: singleReqRevision,
+    // Per-requirement evaluation map (so 1-to-many VER tickets evaluate every linked requirement's revision hash!)
+    const evalByRequirement = {};
+    for (const r of linkedReqs) {
+      evalByRequirement[r.key] = evaluateVerificationEvidence(ver.kvsVerifications, effectiveReleaseVersion, {
+        requirementKey: r.key,
+        requirementRevision: r.revisionHash,
+        targetBuildRef: effectiveTargetBuildRef,
+        allowSyntheticDemo: ver.isSyntheticDemoItem
+      });
+    }
+
+    const baseEval = evaluateVerificationEvidence(ver.kvsVerifications, effectiveReleaseVersion, {
+      targetBuildRef: effectiveTargetBuildRef,
       allowSyntheticDemo: ver.isSyntheticDemoItem
     });
-    const verified = evalRes.hasRecords ? evalRes.allLatestPassed : false;
+
+    const reqEvalList = Object.values(evalByRequirement);
+    const firstFailingReqEval = reqEvalList.find((ev) => !ev.allLatestPassed) || null;
+    const evalRes = firstFailingReqEval || (reqEvalList.length > 0 ? reqEvalList[0] : baseEval);
+    const verified =
+      reqEvalList.length > 0
+        ? reqEvalList.every((ev) => ev.hasRecords && ev.allLatestPassed)
+        : baseEval.hasRecords && baseEval.allLatestPassed;
 
     let latestOutcome = 'PENDING';
     if (!evalRes.hasRecords) {
@@ -878,16 +967,21 @@ export function evaluateClinicalCompliance({
       latestOutcome = 'STALE_RELEASE';
     } else if (evalRes.hasUnboundRelease) {
       latestOutcome = 'UNBOUND_RELEASE';
+    } else if (evalRes.hasBuildMismatch) {
+      latestOutcome = 'STALE_BUILD';
     } else if (evalRes.hasMissingEvidenceRef) {
       latestOutcome = 'MISSING_EVIDENCE_REF';
     } else if (evalRes.hasStaleRevision) {
-      latestOutcome = 'STALE_REVISION';
+      latestOutcome = 'STALE_REQ_REVISION';
+    } else if (evalRes.hasMissingRequirementRevision) {
+      latestOutcome = 'UNBOUND_REQ_REVISION';
     } else {
       latestOutcome = 'PASSED';
     }
 
     return {
       ...ver,
+      evalByRequirement,
       verificationEval: evalRes,
       verified,
       latestOutcome,
@@ -909,6 +1003,16 @@ export function evaluateClinicalCompliance({
       reasons.push(`Confluence page scan incomplete (${coverage.confluenceFetched} pages fetched)`);
     if (coverage.remoteLinksTruncated)
       reasons.push(`Jira remote-link scan truncated at ${coverage.remoteLinksFetched} issues`);
+    if (coverage.kvsTruncated) {
+      const badLedgers = Object.entries(coverage.kvsLedgers || {})
+        .filter(([, meta]) => meta && !meta.complete)
+        .map(([name, meta]) => `${name} (${meta.truncationReason || 'truncated/unreadable'})`);
+      reasons.push(
+        badLedgers.length > 0
+          ? `Forge KVS ledger scan incomplete: ${badLedgers.join('; ')}`
+          : 'Forge KVS ledger scan incomplete'
+      );
+    }
     if (coverage.errors.length > 0) reasons.push(coverage.errors.join('; '));
 
     blockers.push({
@@ -918,8 +1022,9 @@ export function evaluateClinicalCompliance({
       safetyClass: 'System',
       issueKey: projectKey,
       title: 'Incomplete Audit Coverage — Sign-Off Blocked',
-      detail: `${reasons.join('. ')}. ClinGate refuses to certify a release on partial or truncated evidence.`,
-      recommendedAction: 'Narrow project/space scope or resolve read permissions and re-run Audit Now.'
+      detail: `${reasons.join('. ')}. ClinGate refuses to certify a release on partial, truncated, or unreadable evidence.`,
+      recommendedAction:
+        'Narrow project/space scope, prune/archive excessive historical KVS entries, or resolve read permissions and re-run Audit Now.'
     });
   }
 
@@ -947,10 +1052,21 @@ export function evaluateClinicalCompliance({
           isDrifted = true;
           driftHours = 1;
           driftReason = `ISO 14971 review recorded determination "${determination}" on "${hdoc.title}" (v${hdoc.versionNumber}) — residual risk not yet accepted.`;
-        } else {
+        } else if (
+          baseline.reviewedRequirementRevision &&
+          baseline.reviewedRequirementRevision !== req.revisionHash
+        ) {
+          // Substantive requirement text changed after ISO 14971 review — ZERO time-window blind spot!
+          isDrifted = true;
           const reqTime = new Date(req.updated).getTime();
-          const revTime = new Date(baseline.reviewedAt).getTime();
-          if (reqTime - revTime > 5 * 60 * 1000) {
+          const revTime = new Date(baseline.reviewedAt || 0).getTime();
+          driftHours = Math.max(1, Math.round(Math.max(0, reqTime - revTime) / 3600000));
+          driftReason = `${req.key} content revision changed (${baseline.reviewedRequirementRevision} → ${req.revisionHash}) after ISO 14971 review (${baseline.reviewedAt}). Human re-review required.`;
+        } else if (!baseline.reviewedRequirementRevision) {
+          // Legacy baseline lacking content hash: strict timestamp comparison (zero 5-minute bypass window!)
+          const reqTime = new Date(req.updated).getTime();
+          const revTime = new Date(baseline.reviewedAt || 0).getTime();
+          if (reqTime > revTime) {
             isDrifted = true;
             driftHours = Math.max(1, Math.round((reqTime - revTime) / 3600000));
             driftReason = `${req.key} was modified after ISO 14971 re-review (${baseline.reviewedAt}).`;
@@ -963,12 +1079,13 @@ export function evaluateClinicalCompliance({
           seededDrift.reason ||
           `${req.key} firmware upper bound changed ${driftHours}h after Hazard Analysis v${hdoc.versionNumber} was approved.`;
       } else {
+        // Strict timestamp comparison: ANY modification to Jira requirement after Confluence Hazard doc triggers drift!
         const reqTime = new Date(req.updated).getTime();
         const docTime = new Date(hdoc.lastUpdated).getTime();
-        if (reqTime - docTime > 5 * 60 * 1000) {
+        if (reqTime > docTime) {
           isDrifted = true;
           driftHours = Math.max(1, Math.round((reqTime - docTime) / 3600000));
-          driftReason = `${req.key} updated ${driftHours}h after "${hdoc.title}" (v${hdoc.versionNumber}).`;
+          driftReason = `${req.key} updated after "${hdoc.title}" (v${hdoc.versionNumber}) was last modified (${hdoc.lastUpdated}).`;
         }
       }
 
@@ -1033,7 +1150,9 @@ export function evaluateClinicalCompliance({
     linkedVerIssues.sort((a, b) => a.key.localeCompare(b.key));
 
     const directEval = evaluateVerificationEvidence(req.kvsVerifications, effectiveReleaseVersion, {
+      requirementKey: req.key,
       requirementRevision: req.revisionHash,
+      targetBuildRef: effectiveTargetBuildRef,
       allowSyntheticDemo: req.isSyntheticDemoItem
     });
 
@@ -1041,7 +1160,11 @@ export function evaluateClinicalCompliance({
     let verificationFailureDetail = '';
 
     if (linkedVerIssues.length > 0) {
-      const failingVers = linkedVerIssues.filter((v) => !v.verified);
+      // Evaluate EVERY linked VER issue strictly against THIS requirement's exact content revision hash!
+      const failingVers = linkedVerIssues.filter((v) => {
+        const reqSpecificEval = v.evalByRequirement?.[req.key] || v.verificationEval;
+        return !(reqSpecificEval?.hasRecords && reqSpecificEval?.allLatestPassed);
+      });
       const directFailed = directEval.hasRecords && !directEval.allLatestPassed;
       isVerified = failingVers.length === 0 && !directFailed;
 
@@ -1050,11 +1173,11 @@ export function evaluateClinicalCompliance({
           verificationFailureDetail = `Direct verification on ${req.key} failed release gate for ${effectiveReleaseVersion}: ${directEval.failureReason}.`;
         } else {
           const firstFail = failingVers[0];
-          const ev = firstFail.verificationEval;
+          const ev = firstFail.evalByRequirement?.[req.key] || firstFail.verificationEval;
           if (ev?.hasRecords && ev.failureReason) {
-            verificationFailureDetail = `Verification ${firstFail.key} blocked for ${effectiveReleaseVersion}: ${ev.failureReason}.`;
+            verificationFailureDetail = `Verification ${firstFail.key} blocked for ${req.key} (${effectiveReleaseVersion}): ${ev.failureReason}.`;
           } else {
-            verificationFailureDetail = `Linked verification ${firstFail.key} (${firstFail.statusName}) lacks a current PASSED objective record bound to ${effectiveReleaseVersion} (${linkedVerIssues.length - failingVers.length}/${linkedVerIssues.length} passed).`;
+            verificationFailureDetail = `Linked verification ${firstFail.key} (${firstFail.statusName}) lacks a current PASSED objective record bound to ${effectiveReleaseVersion} and ${req.key} rev ${req.revisionHash} (${linkedVerIssues.length - failingVers.length}/${linkedVerIssues.length} passed).`;
           }
         }
       }
@@ -1064,7 +1187,7 @@ export function evaluateClinicalCompliance({
         if (directEval.hasRecords && directEval.failureReason) {
           verificationFailureDetail = `Verification on ${req.key} blocked for ${effectiveReleaseVersion}: ${directEval.failureReason}.`;
         } else {
-          verificationFailureDetail = `No objective PASSED verification protocol record bound to ${effectiveReleaseVersion} found for ${req.key}.`;
+          verificationFailureDetail = `No objective PASSED verification protocol record bound to ${effectiveReleaseVersion} and ${req.key} rev ${req.revisionHash} found.`;
         }
       }
     }
@@ -1077,17 +1200,19 @@ export function evaluateClinicalCompliance({
         releaseVersion: rec.releaseVersion || '',
         buildRef: rec.buildRef || '',
         evidenceRef: rec.evidenceRef || '',
+        requirementRevision: rec.requirementRevisions?.[req.key] || rec.requirementRevision || '',
         recordedAt: rec.recordedAt || '',
         syntheticDemo: isSyntheticVerificationRecord(rec)
       })),
       ...linkedVerIssues.flatMap((v) =>
-        (v.verificationEval?.latestByProtocol || []).map((rec) => ({
+        ((v.evalByRequirement?.[req.key] || v.verificationEval)?.latestByProtocol || []).map((rec) => ({
           issueKey: v.key,
           protocolId: rec.protocolId,
           outcome: rec.outcome,
           releaseVersion: rec.releaseVersion || '',
           buildRef: rec.buildRef || '',
           evidenceRef: rec.evidenceRef || '',
+          requirementRevision: rec.requirementRevisions?.[req.key] || rec.requirementRevision || '',
           recordedAt: rec.recordedAt || '',
           syntheticDemo: isSyntheticVerificationRecord(rec)
         }))
@@ -1318,6 +1443,7 @@ export function evaluateClinicalCompliance({
     confluenceScopeMode: coverage.confluenceScopeMode,
     boundSpaceIds: coverage.boundSpaceIds,
     docsEvaluated: clinicalDocs.length,
+    docsSampledInGraph: teamworkGraph?.summary?.sampledPagesCount ?? Math.min(3, clinicalDocs.length),
     docsWithVerifiedOwners: docsWithOwners,
     sopGovernancePoints,
     graphOwnershipPoints,
@@ -1561,6 +1687,7 @@ export function evaluateClinicalCompliance({
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     projectKey,
     releaseVersion: effectiveReleaseVersion,
+    targetBuildRef: effectiveTargetBuildRef,
     policyPassThreshold: POLICY_PASS_THRESHOLD,
     scanCoverageComplete: coverage.complete,
     confluenceScopeMode: coverage.confluenceScopeMode,
@@ -1611,6 +1738,7 @@ export function evaluateClinicalCompliance({
     projectKey,
     projectName: projectName || projectKey,
     releaseVersion: effectiveReleaseVersion,
+    targetBuildRef: effectiveTargetBuildRef,
     evaluatedAt: new Date().toISOString(),
     standard: REGULATORY_STANDARD,
     phiNotice:
@@ -1664,7 +1792,7 @@ export function evaluateClinicalCompliance({
         max: 10,
         detail:
           twgConnectivity === 'CONNECTED'
-            ? `SOP Governance ${sopGovernancePoints}/4 · Graph Owners ${graphOwnershipPoints}/6 (${docsWithOwners}/${clinicalDocs.length} docs verified, ${teamworkGraph.summary.queriesSucceeded}/${teamworkGraph.summary.queriesExecuted} queries ok)`
+            ? `SOP Governance ${sopGovernancePoints}/4 · Graph Owners ${graphOwnershipPoints}/6 (${docsWithOwners}/${clinicalDocs.length} docs verified; sampled ${teamworkGraphMetrics.docsSampledInGraph}/${clinicalDocs.length} docs)`
             : `SOP Governance ${sopGovernancePoints}/4 · Graph Owners 0/6 (${twgConnectivity === 'FORBIDDEN' ? '403 permission denied' : 'Teamwork Graph unavailable'})`
       }
     ],

@@ -30,6 +30,12 @@ export function computeVerificationEventId(issueKey, record = {}) {
   }
   const ts = Date.parse(record?.recordedAt || 0) || 0;
   const bucket = Math.floor(ts / 15000);
+  const revEntries =
+    record?.requirementRevisions && typeof record.requirementRevisions === 'object'
+      ? Object.entries(record.requirementRevisions).sort(([a], [b]) => a.localeCompare(b))
+      : record?.requirementRevision
+        ? [['_', String(record.requirementRevision)]]
+        : [];
   const material = JSON.stringify([
     String(issueKey || '').trim().toUpperCase(),
     String(record?.protocolId || '').trim().toUpperCase(),
@@ -38,6 +44,7 @@ export function computeVerificationEventId(issueKey, record = {}) {
     String(record?.buildRef || '').trim(),
     String(record?.evidenceRef || '').trim(),
     String(record?.notes || '').trim(),
+    revEntries,
     bucket
   ]);
   return createHash('sha256').update(material).digest('hex').slice(0, 16);
@@ -55,41 +62,120 @@ function sortRecordsNewestFirst(records = []) {
   );
 }
 
+function attachCoverageMeta(target, coverage) {
+  if (target && typeof target === 'object') {
+    Object.defineProperty(target, '_kvsCoverage', {
+      value: coverage,
+      enumerable: false,
+      configurable: true
+    });
+  }
+  return target;
+}
+
 /**
- * Build a KVS repository bound to either real `@forge/kvs` or an injected store for tests.
- * Uses per-record independent keys + prefix `query()` (BEGINS_WITH) so concurrent writers
- * across parallel requests or multiple Forge workers NEVER overwrite each other.
+ * Build a concurrency-safe, fail-closed KVS repository bound to `@forge/kvs` (or an injected store).
+ * - Uses per-record independent keys + native `BEGINS_WITH` prefix queries.
+ * - Explicitly reports pagination coverage (`complete`, `truncated`, `truncationReason`, `rounds`, `fetched`)
+ *   so hitting round/item caps (e.g. > 2,000 events), duplicate cursors, or KVS read errors ALWAYS
+ *   propagates into `INCOMPLETE_SCAN` and blocks release archiving.
  */
 export function createKvsStore(store = kvs) {
-  async function listByPrefix(prefix) {
+  async function listByPrefix(prefix, { maxRounds = 100, pageSize = 20, maxConsecutiveEmpty = 2 } = {}) {
     if (typeof store?.query !== 'function') {
-      return { supported: false, items: [] };
+      return {
+        supported: false,
+        items: [],
+        complete: true,
+        truncated: false,
+        truncationReason: null,
+        rounds: 0,
+        fetched: 0
+      };
     }
+
     const items = [];
+    const seenKeys = new Set();
     const seenCursors = new Set();
     let cursor = null;
+    let complete = true;
+    let truncated = false;
+    let truncationReason = null;
+    let rounds = 0;
+    let consecutiveEmpty = 0;
 
-    for (let round = 0; round < 100; round++) {
-      let q = store
-        .query()
-        .where('key', { condition: 'BEGINS_WITH', values: [prefix] })
-        .limit(20);
-      if (cursor) {
-        q = q.cursor(cursor);
-      }
-      const res = await q.getMany();
-      const batch = Array.isArray(res?.results) ? res.results : [];
-      items.push(...batch);
+    try {
+      while (true) {
+        if (rounds >= maxRounds) {
+          complete = false;
+          truncated = true;
+          truncationReason = `KVS pagination budget (${maxRounds} rounds / ~${maxRounds * pageSize} records) exhausted while additional records remained for prefix "${prefix}".`;
+          break;
+        }
 
-      const next = res?.nextCursor || null;
-      if (!next || seenCursors.has(next)) {
-        break;
+        rounds += 1;
+        let q = store
+          .query()
+          .where('key', { condition: 'BEGINS_WITH', values: [prefix] })
+          .limit(pageSize);
+        if (cursor) {
+          q = q.cursor(cursor);
+        }
+
+        const res = await q.getMany();
+        const batch = Array.isArray(res?.results) ? res.results : [];
+        for (const entry of batch) {
+          if (entry?.key && !seenKeys.has(entry.key)) {
+            seenKeys.add(entry.key);
+            items.push(entry);
+          } else if (!entry?.key) {
+            items.push(entry);
+          }
+        }
+
+        const next = typeof res?.nextCursor === 'string' && res.nextCursor.trim() ? res.nextCursor.trim() : null;
+        if (!next) {
+          break;
+        }
+
+        // Continuation cursor still present -> enforce fail-closed guards!
+        if (seenCursors.has(next) || next === cursor) {
+          complete = false;
+          truncated = true;
+          truncationReason = `Duplicate KVS pagination cursor detected ("${next.slice(0, 24)}") for prefix "${prefix}".`;
+          break;
+        }
+        seenCursors.add(next);
+
+        if (batch.length === 0) {
+          consecutiveEmpty += 1;
+          if (consecutiveEmpty >= maxConsecutiveEmpty) {
+            complete = false;
+            truncated = true;
+            truncationReason = `KVS returned ${consecutiveEmpty} empty page(s) while nextCursor remained active for prefix "${prefix}".`;
+            break;
+          }
+        } else {
+          consecutiveEmpty = 0;
+        }
+
+        cursor = next;
       }
-      seenCursors.add(next);
-      cursor = next;
+    } catch (err) {
+      complete = false;
+      truncated = true;
+      truncationReason = `KVS prefix read error for "${prefix}": ${err?.message || String(err)}`;
     }
 
-    return { supported: true, items };
+    return {
+      supported: true,
+      items,
+      complete,
+      truncated,
+      truncationReason,
+      rounds,
+      fetched: items.length
+    };
   }
 
   async function appendFallbackIndexKey(indexKey, itemKey) {
@@ -140,19 +226,33 @@ export function createKvsStore(store = kvs) {
     await store.set(`clingate:demo:${projectKey}`, state);
   }
 
-  /**
-   * Read all verification records for a project from independent event keys (plus legacy blob if present).
-   */
-  async function getVerificationLedger(projectKey) {
-    if (!projectKey) return {};
+  async function getVerificationLedgerWithCoverage(projectKey, queryOpts = {}) {
+    if (!projectKey) {
+      return {
+        data: {},
+        coverage: { ledgerName: 'verifications', complete: true, truncated: false, truncationReason: null, fetched: 0, rounds: 0 }
+      };
+    }
+
     const prefix = `clingate:ver:${projectKey}:`;
-    const [prefixResult, legacyBlob] = await Promise.all([
-      listByPrefix(prefix),
-      store.get(`clingate:verifications:${projectKey}`)
+    let legacyBlob = null;
+    let legacyError = null;
+    const [prefixResult] = await Promise.all([
+      listByPrefix(prefix, queryOpts),
+      store.get(`clingate:verifications:${projectKey}`).then(
+        (v) => {
+          legacyBlob = v;
+        },
+        (err) => {
+          legacyError = `Failed to read legacy verification ledger: ${err?.message || String(err)}`;
+        }
+      )
     ]);
 
     const byIssue = {};
     const seenEventIdsByIssue = new Map();
+    let fallbackError = null;
+    let fetchedCount = prefixResult.fetched;
 
     const addRecord = (issueKey, rec) => {
       if (!issueKey || !rec) return;
@@ -175,14 +275,19 @@ export function createKvsStore(store = kvs) {
         addRecord(issueKey, val);
       }
     } else {
-      const idx = await store.get(`clingate:ver-index:${projectKey}`);
-      const keys = Array.isArray(idx) ? idx : [];
-      const loaded = await Promise.all(keys.map((k) => store.get(k)));
-      for (let i = 0; i < keys.length; i++) {
-        const val = loaded[i];
-        if (!val) continue;
-        const issueKey = val.issueKey || keys[i].split(':')[3];
-        addRecord(issueKey, val);
+      try {
+        const idx = await store.get(`clingate:ver-index:${projectKey}`);
+        const keys = Array.isArray(idx) ? idx : [];
+        const loaded = await Promise.all(keys.map((k) => store.get(k)));
+        fetchedCount = keys.length;
+        for (let i = 0; i < keys.length; i++) {
+          const val = loaded[i];
+          if (!val) continue;
+          const issueKey = val.issueKey || keys[i].split(':')[3];
+          addRecord(issueKey, val);
+        }
+      } catch (err) {
+        fallbackError = `Failed to read verification index: ${err?.message || String(err)}`;
       }
     }
 
@@ -198,13 +303,26 @@ export function createKvsStore(store = kvs) {
     for (const issueKey of Object.keys(byIssue)) {
       byIssue[issueKey] = sortRecordsNewestFirst(byIssue[issueKey]);
     }
-    return byIssue;
+
+    const reasons = [prefixResult.truncationReason, legacyError, fallbackError].filter(Boolean);
+    const complete = prefixResult.complete && !legacyError && !fallbackError;
+    const coverage = {
+      ledgerName: 'verifications',
+      complete,
+      truncated: !complete,
+      truncationReason: reasons.length > 0 ? reasons.join('; ') : null,
+      fetched: fetchedCount,
+      rounds: prefixResult.rounds
+    };
+
+    return { data: attachCoverageMeta(byIssue, coverage), coverage };
   }
 
-  /**
-   * Concurrency-safe, idempotent verification write.
-   * Each event writes to its own independent key `clingate:ver:<project>:<issue>:<eventId>`.
-   */
+  async function getVerificationLedger(projectKey, queryOpts = {}) {
+    const { data } = await getVerificationLedgerWithCoverage(projectKey, queryOpts);
+    return data;
+  }
+
   async function saveVerificationRecord(projectKey, issueKey, record) {
     const cleanIssue = sanitizeKeySegment(issueKey);
     const eventId = computeVerificationEventId(cleanIssue, record);
@@ -215,10 +333,8 @@ export function createKvsStore(store = kvs) {
       eventId
     };
 
-    // Independent per-event write — zero read-modify-write race across concurrent callers!
     await store.set(itemKey, enriched);
 
-    // Fallback index update ONLY when store.query() is unavailable (e.g. minimal mock store)
     if (typeof store?.query !== 'function') {
       await appendFallbackIndexKey(`clingate:ver-index:${projectKey}`, itemKey);
     }
@@ -227,15 +343,33 @@ export function createKvsStore(store = kvs) {
     return ledger[cleanIssue] || [enriched];
   }
 
-  async function getHazardBaselines(projectKey) {
-    if (!projectKey) return {};
+  async function getHazardBaselinesWithCoverage(projectKey, queryOpts = {}) {
+    if (!projectKey) {
+      return {
+        data: {},
+        coverage: { ledgerName: 'hazards', complete: true, truncated: false, truncationReason: null, fetched: 0, rounds: 0 }
+      };
+    }
+
     const prefix = `clingate:haz:${projectKey}:`;
-    const [prefixResult, legacyBlob] = await Promise.all([
-      listByPrefix(prefix),
-      store.get(`clingate:baselines:${projectKey}`)
+    let legacyBlob = null;
+    let legacyError = null;
+    const [prefixResult] = await Promise.all([
+      listByPrefix(prefix, queryOpts),
+      store.get(`clingate:baselines:${projectKey}`).then(
+        (v) => {
+          legacyBlob = v;
+        },
+        (err) => {
+          legacyError = `Failed to read legacy hazard baselines: ${err?.message || String(err)}`;
+        }
+      )
     ]);
 
     const merged = {};
+    let fallbackError = null;
+    let fetchedCount = prefixResult.fetched;
+
     if (legacyBlob && typeof legacyBlob === 'object') {
       Object.assign(merged, legacyBlob);
     }
@@ -248,17 +382,38 @@ export function createKvsStore(store = kvs) {
         merged[bKey] = val;
       }
     } else {
-      const idx = await store.get(`clingate:haz-index:${projectKey}`);
-      const keys = Array.isArray(idx) ? idx : [];
-      const loaded = await Promise.all(keys.map((k) => store.get(k)));
-      for (const val of loaded) {
-        if (!val) continue;
-        const bKey = val.baselineKey || `${val.requirementKey}::${val.pageId}`;
-        merged[bKey] = val;
+      try {
+        const idx = await store.get(`clingate:haz-index:${projectKey}`);
+        const keys = Array.isArray(idx) ? idx : [];
+        const loaded = await Promise.all(keys.map((k) => store.get(k)));
+        fetchedCount = keys.length;
+        for (const val of loaded) {
+          if (!val) continue;
+          const bKey = val.baselineKey || `${val.requirementKey}::${val.pageId}`;
+          merged[bKey] = val;
+        }
+      } catch (err) {
+        fallbackError = `Failed to read hazard baseline index: ${err?.message || String(err)}`;
       }
     }
 
-    return merged;
+    const reasons = [prefixResult.truncationReason, legacyError, fallbackError].filter(Boolean);
+    const complete = prefixResult.complete && !legacyError && !fallbackError;
+    const coverage = {
+      ledgerName: 'hazards',
+      complete,
+      truncated: !complete,
+      truncationReason: reasons.length > 0 ? reasons.join('; ') : null,
+      fetched: fetchedCount,
+      rounds: prefixResult.rounds
+    };
+
+    return { data: attachCoverageMeta(merged, coverage), coverage };
+  }
+
+  async function getHazardBaselines(projectKey, queryOpts = {}) {
+    const { data } = await getHazardBaselinesWithCoverage(projectKey, queryOpts);
+    return data;
   }
 
   async function saveHazardBaseline(projectKey, baselineKey, record) {
@@ -278,15 +433,33 @@ export function createKvsStore(store = kvs) {
     return getHazardBaselines(projectKey);
   }
 
-  async function getCapaLedger(projectKey) {
-    if (!projectKey) return {};
+  async function getCapaLedgerWithCoverage(projectKey, queryOpts = {}) {
+    if (!projectKey) {
+      return {
+        data: {},
+        coverage: { ledgerName: 'capas', complete: true, truncated: false, truncationReason: null, fetched: 0, rounds: 0 }
+      };
+    }
+
     const prefix = `clingate:capa:${projectKey}:`;
-    const [prefixResult, legacyBlob] = await Promise.all([
-      listByPrefix(prefix),
-      store.get(`clingate:capas:${projectKey}`)
+    let legacyBlob = null;
+    let legacyError = null;
+    const [prefixResult] = await Promise.all([
+      listByPrefix(prefix, queryOpts),
+      store.get(`clingate:capas:${projectKey}`).then(
+        (v) => {
+          legacyBlob = v;
+        },
+        (err) => {
+          legacyError = `Failed to read legacy CAPA ledger: ${err?.message || String(err)}`;
+        }
+      )
     ]);
 
     const merged = {};
+    let fallbackError = null;
+    let fetchedCount = prefixResult.fetched;
+
     if (legacyBlob && typeof legacyBlob === 'object') {
       Object.assign(merged, legacyBlob);
     }
@@ -299,18 +472,39 @@ export function createKvsStore(store = kvs) {
         if (issueKey) merged[issueKey] = val;
       }
     } else {
-      const idx = await store.get(`clingate:capa-index:${projectKey}`);
-      const keys = Array.isArray(idx) ? idx : [];
-      const loaded = await Promise.all(keys.map((k) => store.get(k)));
-      for (let i = 0; i < keys.length; i++) {
-        const val = loaded[i];
-        if (!val) continue;
-        const issueKey = val.issueKey || keys[i].split(':')[3];
-        if (issueKey) merged[issueKey] = val;
+      try {
+        const idx = await store.get(`clingate:capa-index:${projectKey}`);
+        const keys = Array.isArray(idx) ? idx : [];
+        const loaded = await Promise.all(keys.map((k) => store.get(k)));
+        fetchedCount = keys.length;
+        for (let i = 0; i < keys.length; i++) {
+          const val = loaded[i];
+          if (!val) continue;
+          const issueKey = val.issueKey || keys[i].split(':')[3];
+          if (issueKey) merged[issueKey] = val;
+        }
+      } catch (err) {
+        fallbackError = `Failed to read CAPA index: ${err?.message || String(err)}`;
       }
     }
 
-    return merged;
+    const reasons = [prefixResult.truncationReason, legacyError, fallbackError].filter(Boolean);
+    const complete = prefixResult.complete && !legacyError && !fallbackError;
+    const coverage = {
+      ledgerName: 'capas',
+      complete,
+      truncated: !complete,
+      truncationReason: reasons.length > 0 ? reasons.join('; ') : null,
+      fetched: fetchedCount,
+      rounds: prefixResult.rounds
+    };
+
+    return { data: attachCoverageMeta(merged, coverage), coverage };
+  }
+
+  async function getCapaLedger(projectKey, queryOpts = {}) {
+    const { data } = await getCapaLedgerWithCoverage(projectKey, queryOpts);
+    return data;
   }
 
   async function saveCapaMitigation(projectKey, issueKey, record) {
@@ -330,22 +524,40 @@ export function createKvsStore(store = kvs) {
     return getCapaLedger(projectKey);
   }
 
-  /**
-   * Individually stored immutable Release Snapshots / Certificates.
-   * Discovered directly via prefix query `clingate:cert:<project>:` (zero mutable index race!)
-   * plus backward-compatible merge of legacy `clingate:cert-index:<project>` and `clingate:certs:<project>`.
-   */
-  async function getReleaseCertificates(projectKey) {
-    if (!projectKey) return [];
+  async function getReleaseCertificatesWithCoverage(projectKey, queryOpts = {}) {
+    if (!projectKey) {
+      return {
+        data: [],
+        coverage: { ledgerName: 'certificates', complete: true, truncated: false, truncationReason: null, fetched: 0, rounds: 0 }
+      };
+    }
+
     const prefix = `clingate:cert:${projectKey}:`;
-    const [prefixResult, indexList, legacyList] = await Promise.all([
-      listByPrefix(prefix),
-      store.get(`clingate:cert-index:${projectKey}`),
-      store.get(`clingate:certs:${projectKey}`)
+    let indexList = null;
+    let legacyList = null;
+    let legacyError = null;
+
+    const [prefixResult] = await Promise.all([
+      listByPrefix(prefix, queryOpts),
+      store.get(`clingate:cert-index:${projectKey}`).then(
+        (v) => {
+          indexList = v;
+        },
+        (err) => {
+          legacyError = `Failed to read certificate index: ${err?.message || String(err)}`;
+        }
+      ),
+      store.get(`clingate:certs:${projectKey}`).then(
+        (v) => {
+          legacyList = v;
+        },
+        (err) => {
+          legacyError = legacyError || `Failed to read legacy certificates: ${err?.message || String(err)}`;
+        }
+      )
     ]);
 
     const byHash = new Map();
-
     if (prefixResult.supported) {
       for (const entry of prefixResult.items) {
         const cert = entry?.value;
@@ -356,11 +568,15 @@ export function createKvsStore(store = kvs) {
     const hashes = Array.isArray(indexList) ? indexList : [];
     const missingHashes = hashes.filter((h) => !byHash.has(h));
     if (missingHashes.length > 0) {
-      const loaded = await Promise.all(
-        missingHashes.map((hash) => store.get(`clingate:cert:${projectKey}:${hash}`))
-      );
-      for (const cert of loaded) {
-        if (cert?.sha256) byHash.set(cert.sha256, cert);
+      try {
+        const loaded = await Promise.all(
+          missingHashes.map((hash) => store.get(`clingate:cert:${projectKey}:${hash}`))
+        );
+        for (const cert of loaded) {
+          if (cert?.sha256) byHash.set(cert.sha256, cert);
+        }
+      } catch (err) {
+        legacyError = legacyError || `Failed to load indexed certificate(s): ${err?.message || String(err)}`;
       }
     }
 
@@ -372,9 +588,27 @@ export function createKvsStore(store = kvs) {
       }
     }
 
-    return [...byHash.values()].sort(
+    const sorted = [...byHash.values()].sort(
       (a, b) => (Date.parse(b.issuedAt || 0) || 0) - (Date.parse(a.issuedAt || 0) || 0)
     );
+
+    const reasons = [prefixResult.truncationReason, legacyError].filter(Boolean);
+    const complete = prefixResult.complete && !legacyError;
+    const coverage = {
+      ledgerName: 'certificates',
+      complete,
+      truncated: !complete,
+      truncationReason: reasons.length > 0 ? reasons.join('; ') : null,
+      fetched: sorted.length,
+      rounds: prefixResult.rounds
+    };
+
+    return { data: attachCoverageMeta(sorted, coverage), coverage };
+  }
+
+  async function getReleaseCertificates(projectKey, queryOpts = {}) {
+    const { data } = await getReleaseCertificatesWithCoverage(projectKey, queryOpts);
+    return data;
   }
 
   async function saveReleaseCertificate(projectKey, cert) {
@@ -396,12 +630,16 @@ export function createKvsStore(store = kvs) {
     getDemoState,
     setDemoState,
     getVerificationLedger,
+    getVerificationLedgerWithCoverage,
     saveVerificationRecord,
     getHazardBaselines,
+    getHazardBaselinesWithCoverage,
     saveHazardBaseline,
     getCapaLedger,
+    getCapaLedgerWithCoverage,
     saveCapaMitigation,
     getReleaseCertificates,
+    getReleaseCertificatesWithCoverage,
     saveReleaseCertificate
   };
 }
@@ -415,10 +653,14 @@ export const setProjectConfig = defaultStore.setProjectConfig;
 export const getDemoState = defaultStore.getDemoState;
 export const setDemoState = defaultStore.setDemoState;
 export const getVerificationLedger = defaultStore.getVerificationLedger;
+export const getVerificationLedgerWithCoverage = defaultStore.getVerificationLedgerWithCoverage;
 export const saveVerificationRecord = defaultStore.saveVerificationRecord;
 export const getHazardBaselines = defaultStore.getHazardBaselines;
+export const getHazardBaselinesWithCoverage = defaultStore.getHazardBaselinesWithCoverage;
 export const saveHazardBaseline = defaultStore.saveHazardBaseline;
 export const getCapaLedger = defaultStore.getCapaLedger;
+export const getCapaLedgerWithCoverage = defaultStore.getCapaLedgerWithCoverage;
 export const saveCapaMitigation = defaultStore.saveCapaMitigation;
 export const getReleaseCertificates = defaultStore.getReleaseCertificates;
+export const getReleaseCertificatesWithCoverage = defaultStore.getReleaseCertificatesWithCoverage;
 export const saveReleaseCertificate = defaultStore.saveReleaseCertificate;

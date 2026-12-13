@@ -219,6 +219,7 @@ export async function createConfluencePage({ spaceId, title, storageHtml, parent
 export async function appendHazardReviewToPage({
   pageId,
   requirementKey,
+  requirementRevision = null,
   rationale,
   reviewerName,
   determination = 'NEEDS_REVIEW',
@@ -250,12 +251,16 @@ export async function appendHazardReviewToPage({
   const escapedRationale = escapeXml(rationale);
   const escapedReviewer = escapeXml(reviewerName || 'Human Reviewer');
 
+  const revRow = requirementRevision
+    ? `\n        <tr><th>Requirement Revision Hash</th><td>${escapeXml(requirementRevision)}</td></tr>`
+    : '';
+
   const addendumHtml = `
     <hr />
     <h3>ClinGate ISO 14971 Design Change Impact Review (${escapedReq})</h3>
     <table>
       <tbody>
-        <tr><th>Triggering Requirement</th><td>${escapedReq}</td></tr>
+        <tr><th>Triggering Requirement</th><td>${escapedReq}</td></tr>${revRow}
         <tr><th>Baseline Page Version Reviewed</th><td>v${currentVersion}</td></tr>
         <tr><th>Review Timestamp (UTC)</th><td>${escapeXml(timestamp)}</td></tr>
         <tr><th>Human Reviewer</th><td>${escapedReviewer}</td></tr>

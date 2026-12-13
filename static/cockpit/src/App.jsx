@@ -104,6 +104,7 @@ function twgStatusBadge(t) {
 function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const [projectKey, setProjectKey] = useState(initialProjectKey || projects[0]?.key || '');
   const [scopeMode, setScopeMode] = useState('clinical');
+  const [targetBuildRef, setTargetBuildRef] = useState('');
   const [audit, setAudit] = useState(null);
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
@@ -124,12 +125,17 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   };
 
   const loadAudit = useCallback(
-    async (targetKey, targetScope) => {
+    async (targetKey, targetScope, explicitBuild = null) => {
       const key = targetKey || projectKey;
       const mode = targetScope || scopeMode;
+      const build = explicitBuild !== null ? explicitBuild : targetBuildRef;
       setLoading(true);
       try {
-        const res = await invoke('getProjectAudit', { projectKey: key, scopeMode: mode });
+        const res = await invoke('getProjectAudit', {
+          projectKey: key,
+          scopeMode: mode,
+          targetBuildRef: build?.trim() || null
+        });
         if (res?.error) {
           showToast('error', res.error);
           return;
@@ -152,7 +158,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
         setLoading(false);
       }
     },
-    [projectKey, scopeMode]
+    [projectKey, scopeMode, targetBuildRef]
   );
 
   useEffect(() => {
@@ -268,6 +274,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
         const res = await invoke('issueReleaseCertificate', {
           projectKey,
           releaseVersion: action.releaseVersion,
+          targetBuildRef: action.targetBuildRef || targetBuildRef.trim() || null,
           expectedSnapshotHash: action.expectedSnapshotHash,
           publishToConfluence: action.publishToConfluence
         });
@@ -346,6 +353,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                 {audit?.releaseVersion && (
                   <span className="cg-mono" style={{ color: '#5eead4' }}>
                     · Target: {audit.releaseVersion}
+                    {audit.targetBuildRef ? ` [${audit.targetBuildRef}]` : ''}
                   </span>
                 )}
               </p>
@@ -407,6 +415,20 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
               {seeding ? 'Seeding CardioPulse v2.4…' : 'Seed CardioPulse v2.4 Demo'}
             </button>
 
+            <input
+              type="text"
+              className="cg-select cg-mono"
+              style={{ width: 185, fontSize: 11.5 }}
+              value={targetBuildRef}
+              onChange={(e) => setTargetBuildRef(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') loadAudit(projectKey, scopeMode, e.currentTarget.value);
+              }}
+              placeholder="Lock Build SHA (optional)"
+              title="Optional immutable build tag or Git commit SHA to enforce across all protocols under this release"
+              aria-label="Optional Target Build Reference"
+            />
+
             <button
               type="button"
               className="cg-btn cg-btn-ghost-dark"
@@ -430,6 +452,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                 setModal({
                   type: 'cert',
                   releaseVersion: audit?.releaseVersion,
+                  targetBuildRef: audit?.targetBuildRef || targetBuildRef.trim() || '',
                   expectedSnapshotHash: audit?.snapshotFingerprint
                 })
               }
@@ -522,6 +545,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                           {audit.scanCoverage?.complete ? 'COMPLETE' : 'INCOMPLETE'}
                         </strong>{' '}
                         ({audit.scanCoverage?.jiraFetched ?? 0} Jira · {audit.scanCoverage?.confluenceFetched ?? 0} Docs ·{' '}
+                        KVS: {audit.scanCoverage?.kvsTruncated ? 'INCOMPLETE' : 'OK'} ·{' '}
                         {audit.scanCoverage?.confluenceScopeMode === 'BOUND_SPACE'
                           ? 'Bound Space'
                           : 'Linked Pages Only'}
@@ -671,6 +695,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                           setModal({
                             type: 'cert',
                             releaseVersion: audit.releaseVersion,
+                            targetBuildRef: audit.targetBuildRef || targetBuildRef.trim() || '',
                             expectedSnapshotHash: audit.snapshotFingerprint
                           })
                         }
@@ -1059,13 +1084,17 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                       <div style={{ fontSize: 12, color: '#6c8097' }}>
                         Executed via <code className="cg-mono">asUser().requestTeamworkGraph()</code> · Heartbeat:{' '}
                         <strong>{audit.teamworkGraph?.heartbeatOk ? 'OK' : 'DOWN'}</strong> · Signals:{' '}
-                        <strong>{audit.teamworkGraph?.summary?.totalGraphSignals ?? 0}</strong> · Graph Owners Score:{' '}
+                        <strong>{audit.teamworkGraph?.summary?.totalGraphSignals ?? 0}</strong> · Sampled:{' '}
+                        <strong>
+                          {audit.teamworkGraphMetrics?.docsSampledInGraph ?? 0}/
+                          {audit.teamworkGraphMetrics?.docsEvaluated ?? 0} docs
+                        </strong>{' '}
+                        · Graph Owners Score:{' '}
                         <strong>
                           {audit.teamworkGraphMetrics?.graphOwnershipPoints ?? 0}/
                           {audit.teamworkGraphMetrics?.maxGraphOwnershipPoints ?? 6}
                         </strong>{' '}
-                        ({audit.teamworkGraphMetrics?.docsWithVerifiedOwners ?? 0}/
-                        {audit.teamworkGraphMetrics?.docsEvaluated ?? 0} docs · Scope:{' '}
+                        ({audit.teamworkGraphMetrics?.docsWithVerifiedOwners ?? 0} verified · Scope:{' '}
                         {audit.scanCoverage?.confluenceScopeMode === 'BOUND_SPACE'
                           ? 'Bound Space'
                           : 'Linked Pages Only'}
@@ -1236,7 +1265,8 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                               IEC 62304 / FDA QMSR Human Release Readiness Snapshot
                             </div>
                             <h3 style={{ margin: '4px 0 4px', fontSize: 18 }}>
-                              {cert.releaseVersion} · Score {cert.score}/100
+                              {cert.releaseVersion}
+                              {cert.targetBuildRef ? ` · Build ${cert.targetBuildRef}` : ''} · Score {cert.score}/100
                             </h3>
                             <div style={{ fontSize: 12, color: '#9bb3cc' }}>
                               Recorded by <strong>{cert.issuedBy}</strong> on {new Date(cert.issuedAt).toUTCString()}
