@@ -251,7 +251,7 @@ def main():
     srt_path = NARR_DIR / "subtitles.srt"
     if args.burn_subtitles and srt_path.exists():
         # Run FFmpeg with cwd=NARR_DIR and relative 'subtitles.srt' so Windows drive colons & CJK paths never break libass
-        style = "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00081426,BackColour=&H99081426,BorderStyle=4,Outline=1,Shadow=0,MarginV=28"
+        style = "FontName=Arial,FontSize=12,PrimaryColour=&H00FFFFFF,OutlineColour=&H00081426,BackColour=&H88081426,BorderStyle=4,Outline=1,Shadow=0,MarginV=18,MarginL=80,MarginR=80"
         cmd = [
             "ffmpeg",
             "-y",
