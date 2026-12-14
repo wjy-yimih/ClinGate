@@ -63,6 +63,67 @@ export async function getProjectDetails(projectKey) {
   return parseJsonSafe(res);
 }
 
+const CLINICAL_JQL_LABELS = [
+  'iec-62304',
+  'iso-14971',
+  'class-c',
+  'class-b',
+  'class-a',
+  'iec-class-c',
+  'iec-class-b',
+  'iec-class-a',
+  'clingate-demo',
+  'verification',
+  'hil-test',
+  'capa',
+  'safety-defect',
+  'design-input'
+];
+
+/**
+ * Build a Jira Cloud JQL query that aligns with ClinGate's scope mode.
+ * In `clinical` mode, filters server-side to clinical design-control signals (labels,
+ * exact IEC/ISO tokens, and explicit demo/pinned keys) so large enterprise Jira projects
+ * with thousands of non-clinical tickets do not falsely hit the fail-closed 500-issue cap.
+ * In `all` mode, scans the full project and still fails closed if the cap is exceeded.
+ */
+export function buildProjectIssuesJql(projectKey, { scopeMode = 'all', includeIssueKeys = [] } = {}) {
+  const safeProjectKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
+  if (!safeProjectKey) {
+    throw new Error('Invalid Jira project key.');
+  }
+  if (scopeMode !== 'clinical') {
+    return `project = "${safeProjectKey}" ORDER BY created DESC`;
+  }
+
+  const safeKeys = [
+    ...new Set(
+      (includeIssueKeys || [])
+        .map((k) => String(k || '').trim().toUpperCase())
+        .filter((k) => /^[A-Z][A-Z0-9_]+-\d+$/.test(k))
+    )
+  ];
+
+  const clauses = [
+    `labels in (${CLINICAL_JQL_LABELS.map((l) => `"${l}"`).join(', ')})`,
+    'summary ~ "\\"REQ-\\""',
+    'summary ~ "\\"VER-\\""',
+    'summary ~ "\\"TEST-\\""',
+    'summary ~ "\\"CAPA-\\""',
+    'text ~ "\\"IEC 62304\\""',
+    'text ~ "\\"ISO 14971\\""',
+    'text ~ "\\"HAZ-\\""',
+    'text ~ "\\"Class-C\\""',
+    'text ~ "\\"Class-B\\""',
+    'text ~ "\\"Class-A\\""'
+  ];
+  if (safeKeys.length > 0) {
+    clauses.push(`key in (${safeKeys.join(', ')})`);
+  }
+
+  return `project = "${safeProjectKey}" AND (${clauses.join(' OR ')}) ORDER BY created DESC`;
+}
+
 /**
  * Fail-closed cursor-paginated Jira issue search via POST /rest/api/3/search/jql.
  * Advances strictly by returned nextPageToken regardless of short pages.
@@ -78,13 +139,12 @@ export async function searchProjectIssues(
     maxRounds = 60,
     timeoutMs = 20000,
     maxConsecutiveEmptyPages = 2,
+    scopeMode = 'all',
+    includeIssueKeys = [],
     requestJiraFn = null
   } = {}
 ) {
-  const safeProjectKey = String(projectKey || '').replace(/[^A-Z0-9_]/gi, '').toUpperCase();
-  if (!safeProjectKey) {
-    throw new Error('Invalid Jira project key.');
-  }
+  const jql = buildProjectIssuesJql(projectKey, { scopeMode, includeIssueKeys });
 
   const doRequest = requestJiraFn || ((url, opts) => asUser().requestJira(url, opts));
   const allIssues = [];
@@ -123,7 +183,7 @@ export async function searchProjectIssues(
     rounds += 1;
 
     const body = {
-      jql: `project = "${safeProjectKey}" ORDER BY created DESC`,
+      jql,
       maxResults: Math.min(pageSize, remaining),
       fields: [
         'summary',

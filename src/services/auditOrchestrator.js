@@ -291,7 +291,6 @@ export function createAuditService(overrides = {}) {
 
     const [
       projectDetails,
-      jiraSearchResult,
       projectConfig,
       demoState,
       verLedgerRes,
@@ -300,10 +299,6 @@ export function createAuditService(overrides = {}) {
       certLedgerRes
     ] = await Promise.all([
       deps.getProjectDetails(resolvedKey),
-      deps.searchProjectIssues(resolvedKey, 500).catch((err) => {
-        scanErrors.push(`Jira scan error: ${err.message}`);
-        return { issues: [], truncated: true, truncationReason: err.message, totalFetched: 0 };
-      }),
       deps.getProjectConfig(resolvedKey).catch((err) => {
         scanErrors.push(`KVS project-config read error: ${err.message}`);
         return null;
@@ -317,6 +312,16 @@ export function createAuditService(overrides = {}) {
       safeLedgerRead(deps.getCapaLedgerWithCoverage(resolvedKey), 'capas', {}),
       safeLedgerRead(deps.getReleaseCertificatesWithCoverage(resolvedKey), 'certificates', [])
     ]);
+
+    const jiraSearchResult = await deps
+      .searchProjectIssues(resolvedKey, 500, {
+        scopeMode,
+        includeIssueKeys: Object.values(demoState?.issues || {})
+      })
+      .catch((err) => {
+        scanErrors.push(`Jira scan error: ${err.message}`);
+        return { issues: [], truncated: true, truncationReason: err.message, totalFetched: 0 };
+      });
 
     if (jiraSearchResult.truncationReason) {
       scanErrors.push(jiraSearchResult.truncationReason);
@@ -986,10 +991,13 @@ export function createAuditService(overrides = {}) {
       };
     }
 
-    const [demoState, projectSearch] = await Promise.all([
-      deps.getDemoState(issueProjectKey),
-      deps.searchProjectIssues(issueProjectKey, 500).catch(() => ({ issues: [] }))
-    ]);
+    const demoState = await deps.getDemoState(issueProjectKey);
+    const projectSearch = await deps
+      .searchProjectIssues(issueProjectKey, 500, {
+        scopeMode: 'clinical',
+        includeIssueKeys: [canonicalKey, ...Object.values(demoState?.issues || {})]
+      })
+      .catch(() => ({ issues: [] }));
 
     const isDemoTarget = isIssueInActiveDemoBatch(demoState, canonicalKey);
     const payloadIsSynthetic =

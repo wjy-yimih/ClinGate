@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { searchProjectIssues } from '../src/services/jiraClient.js';
+import { searchProjectIssues, buildProjectIssuesJql } from '../src/services/jiraClient.js';
 import { listConfluencePages } from '../src/services/confluenceClient.js';
 import { createKvsStore } from '../src/services/kvsStore.js';
 import { seedCardioPulseDemo } from '../src/services/demoSeeder.js';
@@ -352,4 +352,33 @@ test('S5. [R2 P1-1] demoSeeder handles read-only space fallback, mid-seed failur
   assert.equal(ledger[seeded.issues.ver203][0].releaseVersion, 'CardioPulse-v2.4.0-RC1');
   // Pre-existing certificate still intact!
   assert.equal((await repo.getReleaseCertificates('MED'))[0].sha256, 'existing-real-cert');
+});
+
+test('S6. buildProjectIssuesJql scopes clinical queries server-side with escaped hyphen phrases and preserves full scan in all mode', async () => {
+  const allJql = buildProjectIssuesJql('PLAT', { scopeMode: 'all' });
+  assert.equal(allJql, 'project = "PLAT" ORDER BY created DESC');
+
+  const clinJql = buildProjectIssuesJql('PLAT', {
+    scopeMode: 'clinical',
+    includeIssueKeys: ['PLAT-33517', 'PLAT-33518', 'bad key; DROP']
+  });
+  assert.match(clinJql, /^project = "PLAT" AND \(/);
+  assert.ok(clinJql.includes('labels in ("iec-62304"'));
+  assert.ok(clinJql.includes('summary ~ "\\"REQ-\\""'));
+  assert.ok(clinJql.includes('text ~ "\\"IEC 62304\\""'));
+  assert.ok(clinJql.includes('key in (PLAT-33517, PLAT-33518)'));
+  assert.ok(!clinJql.includes('DROP'), 'malformed keys must be stripped');
+
+  let sentJql = '';
+  const res = await searchProjectIssues('PLAT', 500, {
+    scopeMode: 'clinical',
+    includeIssueKeys: ['PLAT-33517'],
+    requestJiraFn: async (_url, opts) => {
+      sentJql = JSON.parse(opts.body).jql;
+      return makeJsonResponse({ issues: [{ key: 'PLAT-33517', fields: { summary: '[REQ-101]' } }] });
+    }
+  });
+  assert.equal(res.truncated, false);
+  assert.equal(res.issues.length, 1);
+  assert.equal(sentJql, buildProjectIssuesJql('PLAT', { scopeMode: 'clinical', includeIssueKeys: ['PLAT-33517'] }));
 });
