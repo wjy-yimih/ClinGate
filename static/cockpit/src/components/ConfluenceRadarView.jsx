@@ -96,11 +96,37 @@ export default function ConfluenceRadarView({ contentId }) {
             {data.title} <span className="cg-mono" style={{ fontSize: 12, color: '#64748b' }}>v{data.versionNumber}</span>
           </div>
         </div>
-        <span className={`cg-badge ${data.hasDrift ? 'cg-badge-drifted' : 'cg-badge-cleared'}`}>
-          {data.hasDrift ? <AlertTriangle size={12} /> : <ShieldCheck size={12} />}
-          {data.hasDrift ? `${data.activeDrifts.length} DRIFT ALERT` : 'SYNCHRONIZED'}
+        <span
+          className={`cg-badge ${
+            data.jiraAuditError
+              ? 'cg-badge-blocked'
+              : data.hasDrift || data.jiraAuditComplete === false
+                ? 'cg-badge-drifted'
+                : 'cg-badge-cleared'
+          }`}
+        >
+          {data.jiraAuditError || data.hasDrift || data.jiraAuditComplete === false ? (
+            <AlertTriangle size={12} />
+          ) : (
+            <ShieldCheck size={12} />
+          )}
+          {data.jiraAuditError
+            ? 'JIRA AUDIT ERROR'
+            : data.hasDrift
+              ? `${data.activeDrifts.length} DRIFT ALERT`
+              : data.jiraAuditComplete === false
+                ? data.projectAmbiguous
+                  ? 'SELECT PROJECT'
+                  : 'SCAN INCOMPLETE'
+                : 'SYNCHRONIZED'}
         </span>
       </div>
+
+      {data.jiraAuditError && (
+        <div className="cg-toast cg-toast-error" style={{ marginBottom: 12 }}>
+          Reverse Jira traceability check failed ({data.jiraAuditError}). Drift status cannot be confirmed synchronized.
+        </div>
+      )}
 
       {data.projectAmbiguous && data.availableProjects?.length > 1 && (
         <div

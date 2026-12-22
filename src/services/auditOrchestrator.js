@@ -717,6 +717,8 @@ export function createAuditService(overrides = {}) {
     let projectAmbiguous = false;
     let availableProjects = [];
 
+    let jiraAuditError = null;
+    let jiraAuditComplete = false;
     try {
       if (!projectKey) {
         const projects = await deps.listProjects();
@@ -734,8 +736,21 @@ export function createAuditService(overrides = {}) {
           siteUrl,
           ensurePageIds: [String(pageId)]
         });
+        if (audit?.error) {
+          jiraAuditError = audit.error;
+          jiraAuditComplete = false;
+        } else if (audit?.scanCoverage?.complete === false) {
+          jiraAuditComplete = false;
+          jiraAuditError =
+            (audit.scanCoverage.errors || []).filter(Boolean).join('; ') ||
+            'Reverse Jira traceability scan was incomplete.';
+        } else {
+          jiraAuditComplete = Boolean(audit);
+        }
       }
     } catch (err) {
+      jiraAuditError = err?.message || 'Failed to query Jira reverse traceability.';
+      jiraAuditComplete = false;
       console.warn('Confluence Radar Jira lookup fallback:', err.message);
     }
 
@@ -803,7 +818,9 @@ export function createAuditService(overrides = {}) {
         webUrl: r.webUrl
       })),
       activeDrifts,
-      hasDrift: activeDrifts.length > 0
+      hasDrift: activeDrifts.length > 0,
+      jiraAuditComplete,
+      jiraAuditError
     };
   }
 
@@ -992,12 +1009,26 @@ export function createAuditService(overrides = {}) {
     }
 
     const demoState = await deps.getDemoState(issueProjectKey);
-    const projectSearch = await deps
-      .searchProjectIssues(issueProjectKey, 500, {
+    let projectSearch;
+    try {
+      projectSearch = await deps.searchProjectIssues(issueProjectKey, 500, {
         scopeMode: 'clinical',
         includeIssueKeys: [canonicalKey, ...Object.values(demoState?.issues || {})]
-      })
-      .catch(() => ({ issues: [] }));
+      });
+    } catch (err) {
+      return {
+        success: false,
+        status: 'JIRA_SEARCH_ERROR',
+        message: `Unable to resolve linked Jira requirements for ${canonicalKey} before logging verification evidence: ${err?.message || 'Jira search failed'}.`
+      };
+    }
+    if (projectSearch?.error || projectSearch?.truncated) {
+      return {
+        success: false,
+        status: 'JIRA_SEARCH_ERROR',
+        message: `Unable to completely resolve linked Jira requirements for ${canonicalKey} before logging verification evidence: ${projectSearch.error || projectSearch.truncationReason || 'Jira issue scan truncated'}.`
+      };
+    }
 
     const isDemoTarget = isIssueInActiveDemoBatch(demoState, canonicalKey);
     const payloadIsSynthetic =
@@ -1356,9 +1387,16 @@ export function createAuditService(overrides = {}) {
   }
 
   async function verifyStoredCertificate({ projectKey, sha256 }) {
-    const { data: certs } = await deps.getReleaseCertificatesWithCoverage(projectKey);
+    const { data: certs, coverage } = await deps.getReleaseCertificatesWithCoverage(projectKey);
     const cert = certs.find((c) => c.sha256 === sha256);
     if (!cert) {
+      if (coverage?.kvsTruncated || (coverage?.errors && coverage.errors.length > 0)) {
+        return {
+          valid: false,
+          verificationStatus: 'INCOMPLETE_SCAN',
+          reason: `Unable to complete Audit Vault scan (${(coverage.errors?.length ? coverage.errors : ['KVS pagination truncated']).join('; ')}). Cannot confirm snapshot presence.`
+        };
+      }
       return {
         valid: false,
         verificationStatus: 'NOT_FOUND',
@@ -1380,6 +1418,24 @@ export function createAuditService(overrides = {}) {
     if (!projectKey) {
       return { ok: false, error: 'projectKey is required.' };
     }
+    let projectDetails = null;
+    try {
+      projectDetails = await deps.getProjectDetails(projectKey);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'PROJECT_ACCESS_DENIED',
+        error: `Cannot authorize Confluence scope change for Jira project "${projectKey}": ${err?.message || 'access denied'}`
+      };
+    }
+    if (!projectDetails) {
+      return {
+        ok: false,
+        status: 'PROJECT_ACCESS_DENIED',
+        error: `Jira project "${projectKey}" is not accessible to the signed-in user.`
+      };
+    }
+    const canonicalProjectKey = projectDetails.key || projectKey;
     const spaces = await deps.listConfluenceSpaces();
     const spaceNameMap = {};
     for (const s of spaces) {
@@ -1390,11 +1446,11 @@ export function createAuditService(overrides = {}) {
     for (const id of cleanIds) {
       allowedSpaceNames[id] = spaceNameMap[id] || id;
     }
-    const saved = await deps.setProjectConfig(projectKey, {
+    const saved = await deps.setProjectConfig(canonicalProjectKey, {
       allowedSpaceIds: cleanIds,
       allowedSpaceNames
     });
-    return { ok: true, config: saved };
+    return { ok: true, projectKey: canonicalProjectKey, config: saved };
   }
 
   async function listAvailableConfluenceSpaces() {

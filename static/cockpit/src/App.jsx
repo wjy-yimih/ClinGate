@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { invoke, view, router } from '@forge/bridge';
 import {
   Activity,
@@ -52,7 +52,7 @@ const MCP_TOOLS_CATALOG = [
   {
     name: 'issue-release-certificate',
     verb: 'CREATE',
-    purpose: 'Verify canCertify & snapshot hash for releaseVersion, archive recomputable v3.0 SHA-256 snapshot in KVS.'
+    purpose: 'Verify canCertify & snapshot hash for releaseVersion, archive recomputable v3.1 SHA-256 snapshot in KVS.'
   }
 ];
 
@@ -116,6 +116,8 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const [copiedId, setCopiedId] = useState('');
   const [verifiedCerts, setVerifiedCerts] = useState({});
   const [expandedCertHash, setExpandedCertHash] = useState('');
+  const auditSeqRef = useRef(0);
+  const targetBuildRefLatest = useRef('');
 
   const showToast = (kind, message) => {
     setToast({ kind, message });
@@ -128,7 +130,8 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
     async (targetKey, targetScope, explicitBuild = null) => {
       const key = targetKey || projectKey;
       const mode = targetScope || scopeMode;
-      const build = explicitBuild !== null ? explicitBuild : targetBuildRef;
+      const build = explicitBuild !== null ? explicitBuild : targetBuildRefLatest.current;
+      const reqSeq = ++auditSeqRef.current;
       setLoading(true);
       try {
         const res = await invoke('getProjectAudit', {
@@ -136,6 +139,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
           scopeMode: mode,
           targetBuildRef: build?.trim() || null
         });
+        if (reqSeq !== auditSeqRef.current) return;
         if (res?.error) {
           showToast('error', res.error);
           return;
@@ -153,12 +157,15 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
           return res.graph.nodes.find((n) => n.status !== 'compliant') || res.graph.nodes[0];
         });
       } catch (err) {
+        if (reqSeq !== auditSeqRef.current) return;
         showToast('error', err?.message || 'Failed to execute live IEC 62304 compliance audit.');
       } finally {
-        setLoading(false);
+        if (reqSeq === auditSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
-    [projectKey, scopeMode, targetBuildRef]
+    [projectKey, scopeMode]
   );
 
   useEffect(() => {
@@ -173,7 +180,11 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const handleBindConfluenceSpace = async (spaceId) => {
     try {
       const nextIds = spaceId ? [spaceId] : [];
-      await invoke('configureConfluenceScope', { projectKey, spaceIds: nextIds });
+      const res = await invoke('configureConfluenceScope', { projectKey, spaceIds: nextIds });
+      if (res?.ok === false || res?.error) {
+        showToast('error', res?.error || 'Failed to update Confluence space scope.');
+        return;
+      }
       showToast(
         'success',
         spaceId
@@ -189,7 +200,11 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const handleSeedDemo = async () => {
     setSeeding(true);
     try {
-      await invoke('seedDemoScenario', { projectKey });
+      const res = await invoke('seedDemoScenario', { projectKey });
+      if (res?.error || res?.ok === false) {
+        showToast('error', res?.error || 'Failed to seed CardioPulse demo scenario.');
+        return;
+      }
       setScopeMode('clinical');
       showToast(
         'success',
@@ -324,7 +339,8 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
     URL.revokeObjectURL(url);
   };
 
-  const canCertify = Boolean(audit?.canCertify);
+  const isBuildFilterDirty = targetBuildRef.trim() !== String(audit?.targetBuildRef || '').trim();
+  const canCertify = Boolean(audit?.canCertify) && !isBuildFilterDirty;
   const allQueueFindings = [...(audit?.blockers || []), ...(audit?.warnings || [])];
   const demoIssueKeys = new Set(audit?.demoBatch?.issueKeys || []);
   const demoPageIds = new Set(audit?.demoBatch?.pageIds || []);
@@ -333,7 +349,8 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
     audit?.requirements?.find((r) => r.driftedDocs?.length)?.key ||
     audit?.requirements?.find((r) => r.safetyClass === 'Class-C')?.key ||
     audit?.requirements?.[0]?.key ||
-    'REQ-102';
+    `${projectKey || 'PROJ'}-1`;
+  const featuredMcpPrompt = `Before editing firmware code for ${featuredMcpIssueKey}, call ClinGate MCP tool inspect-issue-guardrails with issueKey="${featuredMcpIssueKey}", releaseVersion="${audit?.releaseVersion || 'CardioPulse-v2.4.0-RC2'}"${targetBuildRef.trim() ? `, targetBuildRef="${targetBuildRef.trim()}"` : ''} to verify IEC 62304 safety class, linked ISO 14971 hazard doc version, and latest verification outcome.`;
 
   return (
     <div className="cg-shell">
@@ -420,7 +437,10 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
               className="cg-select cg-mono"
               style={{ width: 185, fontSize: 11.5 }}
               value={targetBuildRef}
-              onChange={(e) => setTargetBuildRef(e.target.value)}
+              onChange={(e) => {
+                targetBuildRefLatest.current = e.target.value;
+                setTargetBuildRef(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') loadAudit(projectKey, scopeMode, e.currentTarget.value);
               }}
@@ -444,9 +464,11 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
               className="cg-btn cg-btn-teal"
               disabled={!canCertify || loading}
               title={
-                canCertify
-                  ? 'All controls & complete scan verified — archive SHA-256 snapshot for human sign-off'
-                  : 'Resolve all blockers, warnings, and scan coverage gaps (>= 85 policy score) before archiving'
+                isBuildFilterDirty
+                  ? 'Target Build SHA changed — press Enter or click Audit Now to re-evaluate before archiving'
+                  : canCertify
+                    ? 'All controls & complete scan verified — archive SHA-256 snapshot for human sign-off'
+                    : 'Resolve all blockers, warnings, and scan coverage gaps (>= 85 policy score) before archiving'
               }
               onClick={() =>
                 setModal({
@@ -691,6 +713,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                       <button
                         type="button"
                         className="cg-btn cg-btn-teal"
+                        disabled={!canCertify || loading || busy}
                         onClick={() =>
                           setModal({
                             type: 'cert',
@@ -1231,20 +1254,13 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                       <button
                         type="button"
                         className="cg-btn cg-btn-ghost-dark cg-btn-sm"
-                        onClick={() =>
-                          copyText(
-                            'mcp-prompt',
-                            `Before editing firmware code for ${featuredMcpIssueKey}, call ClinGate MCP tool inspect-issue-guardrails to verify IEC 62304 safety class, linked ISO 14971 hazard doc version, and latest verification outcome.`
-                          )
-                        }
+                        onClick={() => copyText('mcp-prompt', featuredMcpPrompt)}
                       >
                         {copiedId === 'mcp-prompt' ? <Check size={12} /> : <Copy size={12} />} Copy
                       </button>
                     </div>
                     <div className="cg-mono" style={{ lineHeight: 1.55, color: '#cbd5e1' }}>
-                      &quot;Before editing firmware code for {featuredMcpIssueKey}, call ClinGate MCP tool
-                      inspect-issue-guardrails to verify IEC 62304 safety class, linked ISO 14971 hazard doc version,
-                      and latest verification outcome.&quot;
+                      &quot;{featuredMcpPrompt}&quot;
                     </div>
                   </div>
                 </div>

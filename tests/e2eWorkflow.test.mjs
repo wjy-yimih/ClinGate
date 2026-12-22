@@ -13,7 +13,8 @@ function createVirtualAtlassianEnv({
   projectKey = 'QA',
   spaceId = 'sp-eng',
   twgOwnersOnAllDocs = false,
-  duplicateKvsCursor = false
+  duplicateKvsCursor = false,
+  depOverrides = {}
 } = {}) {
   const issues = new Map();
   const remoteLinks = new Map();
@@ -236,7 +237,8 @@ function createVirtualAtlassianEnv({
   }
 
   return {
-    service: createAuditService(deps),
+    service: createAuditService({ ...deps, ...depOverrides }),
+    deps,
     kvsRepo,
     kvsMap,
     issues,
@@ -623,4 +625,129 @@ test('E2E-6. [R3 P1-2] real demoSeeder -> audit -> remediate -> archive produces
   });
   assert.equal(verifyAgain.valid, true);
   assert.equal(verifyAgain.verificationStatus, 'VERIFIED');
+});
+
+test('E2E-7. [R4 Codex] multi-protocol VER with Protocol A FAILED then Protocol B PASSED keeps verified=false AND latestOutcome=FAILED (never contradictory PASSED)', async () => {
+  const env = createVirtualAtlassianEnv({ projectKey: 'QA', twgOwnersOnAllDocs: true });
+  await env.kvsRepo.setProjectConfig('QA', { allowedSpaceIds: ['sp-eng'] });
+  env.addDoc('701', 'ISO 14971 Hazard Analysis (HAZ-01)', '<p>HAZ-01 clamp</p>', '2026-12-10T10:00:00.000Z');
+  env.addDoc('702', 'Clinical Release SOP (SOP-01)', '<p>SOP-01</p>', '2026-12-10T10:00:00.000Z');
+  env.addIssue('QA-1', '[REQ-101] Bolus Clamp HAZ-01', 'Upper bound 10.0 mL/hr.', {
+    labels: ['iec-62304', 'class-c'],
+    updated: '2026-12-10T09:50:00.000Z'
+  });
+  env.addIssue('QA-2', '[VER-201] Multi-protocol HIL suite for QA-1', 'Tests QA-1 across TC01 & TC02.', {
+    labels: ['verification', 'class-c'],
+    links: [{ outwardIssue: { key: 'QA-1' } }]
+  });
+
+  // Protocol A fails first, then Protocol B passes later
+  await env.service.recordVerificationEvidence({
+    projectKey: 'QA',
+    issueKey: 'QA-2',
+    protocolId: 'SVP-2.4-TC01',
+    outcome: 'FAILED',
+    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    buildRef: 'fw@sha-rc2',
+    evidenceRef: 'CI-RUN-1001',
+    notes: 'TC01 overshot latency threshold at 168ms.'
+  });
+  await env.service.recordVerificationEvidence({
+    projectKey: 'QA',
+    issueKey: 'QA-2',
+    protocolId: 'SVP-2.4-TC02',
+    outcome: 'PASSED',
+    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    buildRef: 'fw@sha-rc2',
+    evidenceRef: 'CI-RUN-1002',
+    notes: 'TC02 passed nominal load checks.'
+  });
+
+  const audit = await env.service.runProjectAudit({ projectKey: 'QA', releaseVersion: 'CardioPulse-v2.4.0-RC2' });
+  const ver = audit.verifications.find((v) => v.key === 'QA-2');
+  assert.equal(ver.verified, false);
+  assert.equal(ver.latestOutcome, 'FAILED');
+  assert.equal(audit.canCertify, false);
+});
+
+test('E2E-8. [R4 Codex] configureProjectConfluenceScope authorizes caller via Jira project access before writing KVS', async () => {
+  const env = createVirtualAtlassianEnv({
+    projectKey: 'QA',
+    depOverrides: {
+      getProjectDetails: async (pk) => (pk === 'QA' ? { key: 'QA', name: 'Clinical Software' } : null)
+    }
+  });
+
+  const denied = await env.service.configureProjectConfluenceScope({ projectKey: 'SECRET', spaceIds: ['sp-eng'] });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.status, 'PROJECT_ACCESS_DENIED');
+  assert.equal(await env.kvsRepo.getProjectConfig('SECRET'), null);
+
+  const allowed = await env.service.configureProjectConfluenceScope({ projectKey: 'QA', spaceIds: ['sp-eng'] });
+  assert.equal(allowed.ok, true);
+  assert.deepEqual((await env.kvsRepo.getProjectConfig('QA')).allowedSpaceIds, ['sp-eng']);
+});
+
+test('E2E-9. [R4 Codex] recordVerificationEvidence fails closed when Jira requirement lookup fails (never writes orphaned zero-revision evidence)', async () => {
+  const env = createVirtualAtlassianEnv({
+    projectKey: 'QA',
+    depOverrides: {
+      searchProjectIssues: async () => {
+        throw new Error('Jira 503 transient outage');
+      }
+    }
+  });
+  env.addIssue('QA-1', '[REQ-101] Alarm latency', 'Latency < 150ms.', { labels: ['iec-62304', 'class-c'] });
+  env.addIssue('QA-2', '[VER-201] HIL check for QA-1', 'Tests QA-1.', {
+    labels: ['verification', 'class-c'],
+    links: [{ outwardIssue: { key: 'QA-1' } }]
+  });
+
+  const res = await env.service.recordVerificationEvidence({
+    projectKey: 'QA',
+    issueKey: 'QA-2',
+    protocolId: 'SVP-2.4-TC01',
+    outcome: 'PASSED',
+    releaseVersion: 'CardioPulse-v2.4.0-RC2',
+    buildRef: 'fw@sha-rc2',
+    evidenceRef: 'CI-RUN-2001',
+    notes: 'HIL run passed all cycles.'
+  });
+  assert.equal(res.success, false);
+  assert.equal(res.status, 'JIRA_SEARCH_ERROR');
+  const ledger = await env.kvsRepo.getVerificationLedgerWithCoverage('QA');
+  assert.deepEqual(ledger.data, {});
+});
+
+test('E2E-10. [R4 Codex] verifyStoredCertificate returns INCOMPLETE_SCAN (never false NOT_FOUND) when KVS certificate scan fails or truncates', async () => {
+  const env = createVirtualAtlassianEnv({
+    projectKey: 'QA',
+    depOverrides: {
+      getReleaseCertificatesWithCoverage: async () => ({
+        data: [],
+        coverage: { kvsTruncated: true, errors: ['KVS read timeout'] }
+      })
+    }
+  });
+
+  const res = await env.service.verifyStoredCertificate({ projectKey: 'QA', sha256: 'deadbeef' });
+  assert.equal(res.valid, false);
+  assert.equal(res.verificationStatus, 'INCOMPLETE_SCAN');
+});
+
+test('E2E-11. [R4 Codex] inspectConfluencePageContext fails closed with jiraAuditComplete=false when Jira reverse-trace lookup throws', async () => {
+  const env = createVirtualAtlassianEnv({
+    projectKey: 'QA',
+    depOverrides: {
+      searchProjectIssues: async () => {
+        throw new Error('Jira permission revoked');
+      }
+    }
+  });
+  env.addDoc('701', 'ISO 14971 Hazard Analysis (HAZ-01)', '<p>HAZ-01</p>');
+
+  const radar = await env.service.inspectConfluencePageContext({ pageId: '701', projectKey: 'QA' });
+  assert.equal(radar.jiraAuditComplete, false);
+  assert.ok(radar.jiraAuditError);
+  assert.equal(radar.hasDrift, false);
 });

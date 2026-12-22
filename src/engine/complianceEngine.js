@@ -960,7 +960,14 @@ export function evaluateClinicalCompliance({
     if (!evalRes.hasRecords) {
       latestOutcome = ver.isDone ? 'NO_OBJECTIVE_RECORD' : 'PENDING';
     } else if (evalRes.hasFailure) {
-      latestOutcome = String(evalRes.latestRecord?.outcome || 'FAILED').toUpperCase();
+      const protoOutcomes = Object.values(evalRes.latestByProtocol || {}).map((r) =>
+        String(r?.outcome || '').toUpperCase()
+      );
+      latestOutcome = protoOutcomes.includes('FAILED')
+        ? 'FAILED'
+        : protoOutcomes.includes('CONDITIONAL')
+          ? 'CONDITIONAL'
+          : 'FAILED';
     } else if (evalRes.hasSyntheticEvidenceBlocked) {
       latestOutcome = 'SYNTHETIC_REJECTED';
     } else if (evalRes.hasReleaseMismatch) {
@@ -1632,7 +1639,7 @@ export function evaluateClinicalCompliance({
     id: gateNodeId,
     layer: 3,
     kind: 'RELEASE_GATE',
-    key: latestCert ? `SNAP ${latestCert.sha256.slice(0, 8).toUpperCase()}` : 'IEC 62304 GATE',
+    key: latestCert?.sha256 ? `SNAP ${String(latestCert.sha256).slice(0, 8).toUpperCase()}` : 'IEC 62304 GATE',
     title: latestCert
       ? `Archived: ${latestCert.releaseVersion}`
       : canCertify
@@ -1680,7 +1687,7 @@ export function evaluateClinicalCompliance({
     });
   }
 
-  // Schema v3.0 independently recomputable canonical Evidence Snapshot
+  // Schema v3.1 independently recomputable canonical Evidence Snapshot
   // Includes per-requirement hazard control edges (requirementKey, hazardPageId, pageVersion, controlIds, reviewRecord)
   // and verification edges so changing ANY hazard trace source or release binding immediately changes the fingerprint!
   const evidenceSnapshot = {
