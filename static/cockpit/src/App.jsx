@@ -20,6 +20,7 @@ import {
   Cpu,
   CheckCircle2
 } from 'lucide-react';
+import { buildRtmCsv, buildDhfHtmlReport } from './utils/dhfExport.js';
 import ConfidenceGauge from './components/ConfidenceGauge.jsx';
 import TraceabilityGraph from './components/TraceabilityGraph.jsx';
 import RemediationModal from './components/RemediationModal.jsx';
@@ -109,6 +110,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
   const [loading, setLoading] = useState(true);
   const [seeding, setSeeding] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [guideHidden, setGuideHidden] = useState(false);
   const [activeTab, setActiveTab] = useState('topology');
   const [selectedNode, setSelectedNode] = useState(null);
   const [modal, setModal] = useState(null);
@@ -327,21 +329,48 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
     }
   };
 
-  const downloadReport = () => {
+  const download = (build, prefix, extension, mime) => {
     if (!audit) return;
-    const md = buildRtmMarkdown(audit);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const date = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([build(audit)], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ClinGate-IEC62304-${audit.projectKey}-${new Date().toISOString().slice(0, 10)}.md`;
+    a.download = `${prefix}-${audit.projectKey}-${date}.${extension}`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
+
+  const downloadReport = () => download(buildRtmMarkdown, 'ClinGate-IEC62304', 'md', 'text/markdown;charset=utf-8');
+  const downloadCsvReport = () => download(buildRtmCsv, 'ClinGate-RTM', 'csv', 'text/csv;charset=utf-8');
+  const downloadDhfReport = () => {
+    if (!audit) return;
+    download(buildDhfHtmlReport, 'ClinGate-DHF-Report', 'html', 'text/html;charset=utf-8');
+    showToast('success', 'Open the downloaded DHF report in your browser and press Ctrl+P / Cmd+P to save as PDF.');
+  };
+
+  const exportButtons = (
+    <div className="cg-export-actions" role="group" aria-label="Export current audit">
+      {activeTab === 'matrix' && (
+        <button type="button" className="cg-btn cg-btn-outline cg-btn-sm" onClick={downloadReport}>
+          <Download size={13} /> Export RTM (.md)
+        </button>
+      )}
+      <button type="button" className="cg-btn cg-btn-outline cg-btn-sm" onClick={downloadCsvReport}>
+        <Download size={13} /> Export RTM (.csv)
+      </button>
+      <button type="button" className="cg-btn cg-btn-primary cg-btn-sm" onClick={downloadDhfReport}>
+        <Download size={13} /> Export DHF Report (.html / PDF)
+      </button>
+    </div>
+  );
 
   const isBuildFilterDirty = targetBuildRef.trim() !== String(audit?.targetBuildRef || '').trim();
   const canCertify = Boolean(audit?.canCertify) && !isBuildFilterDirty;
   const allQueueFindings = [...(audit?.blockers || []), ...(audit?.warnings || [])];
+  const blockersCleared = !audit?.blockers?.length;
+  const controlsClosed = allQueueFindings.length === 0 && canCertify;
+  const archived = (audit?.certificates?.length || 0) > 0;
   const demoIssueKeys = new Set(audit?.demoBatch?.issueKeys || []);
   const demoPageIds = new Set(audit?.demoBatch?.pageIds || []);
   const boundSpaceId = audit?.scanCoverage?.boundSpaceIds?.[0] || '';
@@ -356,28 +385,74 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
     <div className="cg-shell">
       <header className="cg-header">
         <div className="cg-header-inner">
-          <div className="cg-brand">
-            <div className="cg-brand-icon">
-              <Activity size={21} color="#00d2a8" strokeWidth={2.4} />
+          <div className="cg-header-top">
+            <div className="cg-brand">
+              <div className="cg-brand-icon">
+                <Activity size={21} color="#00d2a8" strokeWidth={2.4} />
+              </div>
+              <div>
+                <h1 className="cg-brand-title">
+                  ClinGate
+                  <span className="cg-pill-zero-phi">IEC 62304 · ISO 14971 · FDA QMSR · NON-PHI</span>
+                </h1>
+                <p className="cg-brand-sub">
+                  <span>Medical device software traceability &amp; human release readiness assistant.</span>
+                  {audit?.releaseVersion && (
+                    <span className="cg-mono" style={{ color: '#5eead4' }}>
+                      · Target: {audit.releaseVersion}
+                      {audit.targetBuildRef ? ` [${audit.targetBuildRef}]` : ''}
+                    </span>
+                  )}
+                </p>
+              </div>
             </div>
-            <div>
-              <h1 className="cg-brand-title">
-                ClinGate
-                <span className="cg-pill-zero-phi">IEC 62304 · ISO 14971 · FDA QMSR · NON-PHI</span>
-              </h1>
-              <p className="cg-brand-sub">
-                <span>Medical device software traceability &amp; human release readiness assistant.</span>
-                {audit?.releaseVersion && (
-                  <span className="cg-mono" style={{ color: '#5eead4' }}>
-                    · Target: {audit.releaseVersion}
-                    {audit.targetBuildRef ? ` [${audit.targetBuildRef}]` : ''}
-                  </span>
-                )}
-              </p>
+            <div className="cg-header-primary-actions">
+              <button
+                type="button"
+                className="cg-btn cg-btn-ghost-dark"
+                onClick={handleSeedDemo}
+                disabled={seeding || loading}
+              >
+                <Sparkles size={14} color="#00d2a8" />
+                {seeding ? 'Seeding CardioPulse v2.4…' : 'Seed CardioPulse v2.4 Demo'}
+              </button>
+
+              <button
+                type="button"
+                className="cg-btn cg-btn-ghost-dark"
+                onClick={() => loadAudit(projectKey)}
+                disabled={loading}
+              >
+                <RefreshCw size={14} className={loading ? 'cg-spin' : undefined} />
+                Audit Now
+              </button>
+
+              <button
+                type="button"
+                className="cg-btn cg-btn-teal"
+                disabled={!canCertify || loading}
+                title={
+                  isBuildFilterDirty
+                    ? 'Target Build SHA changed — press Enter or click Audit Now to re-evaluate before archiving'
+                    : canCertify
+                      ? 'All controls & complete scan verified — archive SHA-256 snapshot for human sign-off'
+                      : 'Resolve all blockers, warnings, and scan coverage gaps (>= 85 policy score) before archiving'
+                }
+                onClick={() =>
+                  setModal({
+                    type: 'cert',
+                    releaseVersion: audit?.releaseVersion,
+                    targetBuildRef: audit?.targetBuildRef || targetBuildRef.trim() || '',
+                    expectedSnapshotHash: audit?.snapshotFingerprint
+                  })
+                }
+              >
+                <Lock size={14} />
+                Archive Release Snapshot
+              </button>
             </div>
           </div>
-
-          <div className="cg-header-actions">
+          <div className="cg-header-controls">
             {projects.length > 0 && (
               <select
                 className="cg-select"
@@ -422,16 +497,6 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                 : `All Issues (${audit?.counts?.totalProjectIssues ?? 0})`}
             </button>
 
-            <button
-              type="button"
-              className="cg-btn cg-btn-ghost-dark"
-              onClick={handleSeedDemo}
-              disabled={seeding || loading}
-            >
-              <Sparkles size={14} color="#00d2a8" />
-              {seeding ? 'Seeding CardioPulse v2.4…' : 'Seed CardioPulse v2.4 Demo'}
-            </button>
-
             <input
               type="text"
               className="cg-select cg-mono"
@@ -448,40 +513,6 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
               title="Optional immutable build tag or Git commit SHA to enforce across all protocols under this release"
               aria-label="Optional Target Build Reference"
             />
-
-            <button
-              type="button"
-              className="cg-btn cg-btn-ghost-dark"
-              onClick={() => loadAudit(projectKey)}
-              disabled={loading}
-            >
-              <RefreshCw size={14} className={loading ? 'cg-spin' : undefined} />
-              Audit Now
-            </button>
-
-            <button
-              type="button"
-              className="cg-btn cg-btn-teal"
-              disabled={!canCertify || loading}
-              title={
-                isBuildFilterDirty
-                  ? 'Target Build SHA changed — press Enter or click Audit Now to re-evaluate before archiving'
-                  : canCertify
-                    ? 'All controls & complete scan verified — archive SHA-256 snapshot for human sign-off'
-                    : 'Resolve all blockers, warnings, and scan coverage gaps (>= 85 policy score) before archiving'
-              }
-              onClick={() =>
-                setModal({
-                  type: 'cert',
-                  releaseVersion: audit?.releaseVersion,
-                  targetBuildRef: audit?.targetBuildRef || targetBuildRef.trim() || '',
-                  expectedSnapshotHash: audit?.snapshotFingerprint
-                })
-              }
-            >
-              <Lock size={14} />
-              Archive Release Snapshot
-            </button>
           </div>
         </div>
       </header>
@@ -546,6 +577,31 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
               </div>
             )}
 
+            {audit && audit.counts?.totalRequirements > 0 && (
+              guideHidden ? (
+                <button type="button" className="cg-guide-link cg-guide-show" onClick={() => setGuideHidden(false)}>
+                  Show 90s Guided Walkthrough
+                </button>
+              ) : (
+                <section className="cg-guide-strip" aria-label="90s Guided Walkthrough">
+                  <button type="button" className="cg-guide-step" data-done={blockersCleared}
+                    onClick={() => setActiveTab('topology')}>
+                    1. Trace Blockers <span>{blockersCleared ? 'Done' : 'Active'}</span>
+                  </button>
+                  <button type="button" className="cg-guide-step" data-done={controlsClosed}
+                    onClick={() => document.getElementById('cg-action-queue')?.focus()}>
+                    2. Close Human Controls <span>{controlsClosed ? 'Done' : `${allQueueFindings.length} open`}</span>
+                  </button>
+                  <button type="button" className="cg-guide-step" data-done={archived}
+                    onClick={() => setActiveTab('vault')}>
+                    3. Archive &amp; Verify SHA-256 <span>{archived ? 'Done' : 'Pending'}</span>
+                  </button>
+                  <small>Fresh Confluence pages may score 68→94/100 until Teamwork Graph indexes owners (74→100/100); &gt;= 85 clears release.</small>
+                  <button type="button" className="cg-guide-link" onClick={() => setGuideHidden(true)}>Hide</button>
+                </section>
+              )
+            )}
+
             {audit && (
               <section className="cg-hero-grid">
                 <div className="cg-card">
@@ -602,7 +658,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                 </div>
 
                 {/* Unified Action Queue: Incomplete Scan + Critical Blockers + Warnings */}
-                <div className="cg-card">
+                <div className="cg-card" id="cg-action-queue" tabIndex={-1}>
                   <div className="cg-card-header">
                     <div className="cg-eyebrow">Release Gate Action Queue</div>
                     <span
@@ -1011,9 +1067,7 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
                       Real-time Requirement ↔ ISO 14971 Hazard ↔ Latest Verification Outcome
                     </div>
                   </div>
-                  <button type="button" className="cg-btn cg-btn-primary cg-btn-sm" onClick={downloadReport}>
-                    <Download size={13} /> Export RTM (.md)
-                  </button>
+                  {exportButtons}
                 </div>
 
                 <div className="cg-table-wrap">
@@ -1269,6 +1323,10 @@ function CockpitView({ initialProjectKey, projects = [], spaces = [] }) {
 
             {activeTab === 'vault' && audit && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="cg-vault-exports">
+                  <div className="cg-eyebrow">Current audit</div>
+                  {exportButtons}
+                </div>
                 {audit.certificates?.length > 0 ? (
                   audit.certificates.map((cert) => {
                     const check = verifiedCerts[cert.sha256];
