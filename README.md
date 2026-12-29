@@ -18,6 +18,7 @@ A passing test for yesterday’s build can hide a failure in today’s release c
 [![Atlassian MCP Skill](https://img.shields.io/badge/Atlassian%20MCP-Open--Source%20SKILL.md-0052CC)](mcp-skill/SKILL.md)
 [![Runs on Atlassian](https://img.shields.io/badge/Forge-100%25%20Native%20Node%2024%20ARM64-00B8D9)](manifest.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
+[![CI](https://github.com/wjy-yimih/ClinGate/actions/workflows/ci.yml/badge.svg)](https://github.com/wjy-yimih/ClinGate/actions/workflows/ci.yml)
 
 ClinGate runs on native Atlassian Forge (Runs on Atlassian eligible) with no external app servers or CDN dependencies. It supports IEC 62304 and ISO 14971 engineering reviews for SaMD and embedded firmware.
 
